@@ -24,6 +24,7 @@ class Engine : GLSurfaceView.Renderer {
     var panX = 0f
     var panY = 0f
     private var program = 0
+    private var broken = false
     private var w = 1
     private var h = 1
     private val quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
@@ -39,6 +40,9 @@ class Engine : GLSurfaceView.Renderer {
         }
         glBindAttribLocation(program, 0, "a")
         glLinkProgram(program)
+        val status = IntArray(1)
+        glGetProgramiv(program, GL_LINK_STATUS, status, 0)
+        broken = status[0] == 0
         val ids = IntArray(3)
         glGenTextures(3, ids, 0)
         for (unit in 2 downTo 0) {
@@ -79,7 +83,8 @@ class Engine : GLSurfaceView.Renderer {
 
     private fun draw(width: Int, height: Int, fx: Float, fy: Float, z: Float, x: Float, y: Float, off: Boolean) {
         glViewport(0, 0, width, height)
-        glClearColor(0.09f, 0.09f, 0.1f, 1f)
+        // A red background means the graphics code failed
+        glClearColor(if (broken) 0.5f else 0.09f, 0.09f, 0.1f, 1f)
         glClear(GL_COLOR_BUFFER_BIT)
         val p = photo ?: return
         glUseProgram(program)
@@ -123,6 +128,7 @@ class Engine : GLSurfaceView.Renderer {
     fun render(): Bitmap? {
         upload()
         val p = photo ?: return null
+        if (broken) return null
         val tex = IntArray(1)
         val fbo = IntArray(1)
         val old = IntArray(1)
@@ -207,14 +213,14 @@ vec3 blur(float r) {
 void main() {
     vec3 c = texture2D(im, t).rgb;
     if (off > 0.5 || t.x < split) { gl_FragColor = vec4(c, 1.0); return; }
-    float long = max(size.x, size.y);
+    float side = max(size.x, size.y);
     vec3 near = blur(1.5);
     float flatness = 1.0 - smoothstep(0.02, 0.15, abs(L(c) - L(near)));
     c = mix(c, near, ef[3] * flatness);
     c += (L(c) - L(near)) * ef[0] * 2.0;
     float mid = 1.0 - abs(2.0 * L(c) - 1.0);
-    c += (L(c) - L(blur(long * 0.004))) * ef[1] * mid;
-    c += (L(c) - L(blur(long * 0.02))) * ef[2];
+    c += (L(c) - L(blur(side * 0.004))) * ef[1] * mid;
+    c += (L(c) - L(blur(side * 0.02))) * ef[2];
     float haze = ef[4] * 0.15;
     c = (c - haze) / (1.0 - haze);
     c = mix(vec3(L(c)), c, 1.0 + ef[4] * 0.2);
@@ -281,7 +287,7 @@ void main() {
     float lum = L(o);
     o += (rgb(vec3(ef[8] * 100.0, 1.0, 0.5)) - 0.5) * ef[9] * 0.4 * (1.0 - smoothstep(0.0, 0.6, lum));
     o += (rgb(vec3(ef[10] * 100.0, 1.0, 0.5)) - 0.5) * ef[11] * 0.4 * smoothstep(0.4, 1.0, lum);
-    vec3 glow = max(blur(long * 0.01) - 0.6, 0.0) + max(blur(long * 0.025) - 0.6, 0.0);
+    vec3 glow = max(blur(side * 0.01) - 0.6, 0.0) + max(blur(side * 0.025) - 0.6, 0.0);
     o = 1.0 - (1.0 - clamp(o, 0.0, 1.0)) * (1.0 - clamp(glow * ef[5] * 1.5, 0.0, 1.0));
     o *= 1.0 - ef[6] * smoothstep(0.25, 0.75, distance(t, vec2(0.5)));
     float noise = fract(sin(dot(floor(t * size / 2.0), vec2(12.9898, 78.233))) * 43758.5453);
