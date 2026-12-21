@@ -5,67 +5,64 @@ import android.content.ContentValues
 import android.content.Intent
 import android.graphics.*
 import android.net.Uri
+import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.provider.MediaStore
-import android.transition.TransitionManager
 import android.view.*
 import android.widget.*
-import kotlin.math.pow
 
 class MainActivity : Activity() {
-    private lateinit var image: ImageView
-    private lateinit var root: LinearLayout
+    private val engine = Engine()
+    private lateinit var view: GLSurfaceView
     private lateinit var panel: LinearLayout
     private lateinit var scroll: ScrollView
-    private var photo: Bitmap? = null
     private var tool = ""
-    private val values = mutableMapOf<String, Int>()
+    private var color = 0
+    private val undo = ArrayDeque<IntArray>()
+    private val redo = ArrayDeque<IntArray>()
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        root = column()
+        val root = column()
         root.setBackgroundColor(Color.rgb(23, 24, 26))
-
-        val top = LinearLayout(this)
-        top.gravity = Gravity.CENTER_VERTICAL
-        val title = TextView(this)
-        title.text = "SP studio"
-        title.textSize = 20f
-        title.setTextColor(Color.WHITE)
-        title.setPadding(32, 0, 0, 0)
-        top.addView(title, LinearLayout.LayoutParams(0, -2, 1f))
-        top.addView(button("Open") { pick() })
         val before = button("Before") {}
         before.setOnTouchListener { _, e ->
-            if (e.action == MotionEvent.ACTION_DOWN) image.colorFilter = null
-            if (e.action == MotionEvent.ACTION_UP || e.action == MotionEvent.ACTION_CANCEL) refresh()
+            engine.before = e.action != MotionEvent.ACTION_UP && e.action != MotionEvent.ACTION_CANCEL
+            view.requestRender()
             true
         }
-        top.addView(before)
-        top.addView(button("Export") { export() })
-        root.addView(top)
+        root.addView(row(button("Open") { pick() }, before, button("Export") { export() }))
+        root.addView(row(
+            button("Undo") { step(undo, redo) },
+            button("Redo") { step(redo, undo) },
+            button("Reset") { remember(); engine.v = IntArray(44); changed() }))
 
-        image = ImageView(this)
-        val stage = FrameLayout(this)
-        stage.addView(image, FrameLayout.LayoutParams(-1, -1))
-        addZoom(stage)
-        root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
-
-        val tools = LinearLayout(this)
-        for ((name, label) in listOf("Light" to "☀ Light", "Color" to "🎨 Color"))
-            tools.addView(button(label) { show(name) }, LinearLayout.LayoutParams(0, -2, 1f))
-        root.addView(tools)
+        view = GLSurfaceView(this)
+        view.setEGLContextClientVersion(2)
+        view.setRenderer(engine)
+        view.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+        addZoom()
+        root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+        root.addView(row(button("☀ Light") { open("Light") }, button("🌡 Color") { open("Color") },
+            button("🎨 Mixer") { open("Mixer") }))
 
         panel = column()
         panel.setPadding(32, 16, 32, 16)
         scroll = ScrollView(this)
         scroll.addView(panel)
         scroll.visibility = View.GONE
-        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 0.6f))
+        root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 0.7f))
         setContentView(root)
     }
 
+    override fun onPause() { super.onPause(); view.onPause() }
+    override fun onResume() { super.onResume(); view.onResume() }
+
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+    private fun row(vararg items: View) = LinearLayout(this).apply {
+        for (i in items) addView(i, LinearLayout.LayoutParams(0, -2, 1f))
+    }
 
     private fun button(label: String, action: () -> Unit) = Button(this).apply {
         text = label
@@ -73,83 +70,97 @@ class MainActivity : Activity() {
         setOnClickListener { action() }
     }
 
-    private fun show(name: String) {
-        tool = if (tool == name) "" else name
-        TransitionManager.beginDelayedTransition(root)
-        scroll.visibility = if (tool.isEmpty()) View.GONE else View.VISIBLE
-        panel.removeAllViews()
-        val names = when (tool) {
-            "Light" -> listOf("Exposure", "Brightness", "Contrast")
-            "Color" -> listOf("Saturation", "Temperature", "Tint")
-            else -> emptyList()
-        }
-        for (n in names) slider(n)
+    private fun remember() {
+        undo.addLast(engine.v.clone())
+        if (undo.size > 50) undo.removeFirst()
+        redo.clear()
     }
 
-    private fun slider(name: String) {
+    private fun step(from: ArrayDeque<IntArray>, to: ArrayDeque<IntArray>) {
+        val state = from.removeLastOrNull() ?: return
+        to.addLast(engine.v.clone())
+        engine.v = state
+        changed()
+    }
+
+    private fun changed() {
+        fill()
+        view.requestRender()
+    }
+
+    private fun open(name: String) {
+        tool = if (tool == name) "" else name
+        scroll.visibility = if (tool.isEmpty()) View.GONE else View.VISIBLE
+        fill()
+    }
+
+    private fun fill() {
+        panel.removeAllViews()
+        if (tool == "Light") listOf("Exposure", "Brightness", "Contrast", "Pivot", "Highlights",
+            "Shadows", "Whites", "Blacks", "Midtones", "Black point", "White point",
+            "Tone compression", "Highlight recovery", "Shadow recovery")
+            .forEachIndexed { i, n -> slider(n, i) }
+        if (tool == "Color") listOf("Temperature", "Tint", "Saturation", "Vibrance",
+            "Color boost", "Hue rotation")
+            .forEachIndexed { i, n -> slider(n, 14 + i) }
+        if (tool == "Mixer") {
+            val names = listOf("Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta")
+            val colors = LinearLayout(this)
+            names.forEachIndexed { i, n ->
+                colors.addView(button(if (i == color) "● $n" else n) { color = i; fill() })
+            }
+            panel.addView(HorizontalScrollView(this).apply { addView(colors) })
+            listOf("Hue", "Saturation", "Luminance")
+                .forEachIndexed { k, n -> slider("${names[color]} $n", 20 + color * 3 + k) }
+        }
+    }
+
+    private fun slider(name: String, index: Int) {
         val label = TextView(this)
         label.setTextColor(Color.WHITE)
-        label.text = "$name  ${values[name] ?: 0}"
+        label.text = "$name  ${engine.v[index]}"
         val bar = SeekBar(this)
         bar.max = 200
-        bar.progress = (values[name] ?: 0) + 100
+        bar.progress = engine.v[index] + 100
+        bar.setPadding(32, 16, 32, 32)
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
-                values[name] = p - 100
+                if (!user) return
+                engine.v[index] = p - 100
                 label.text = "$name  ${p - 100}"
-                refresh()
+                view.requestRender()
             }
-            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStartTrackingTouch(s: SeekBar) = remember()
             override fun onStopTrackingTouch(s: SeekBar) {}
         })
         panel.addView(label)
         panel.addView(bar)
     }
 
-    private fun value(name: String) = (values[name] ?: 0) / 100f
-
-    private fun filter(): ColorMatrixColorFilter {
-        val m = ColorMatrix()
-        m.setSaturation(1f + value("Saturation"))
-        val e = 2f.pow(value("Exposure"))
-        val t = value("Temperature") * 0.2f
-        val g = 1f - value("Tint") * 0.2f
-        m.postConcat(ColorMatrix().apply { setScale(e * (1f + t), e * g, e * (1f - t), 1f) })
-        val c = 1f + value("Contrast") * 0.5f
-        val o = 128f * (1f - c) + value("Brightness") * 60f
-        m.postConcat(ColorMatrix(floatArrayOf(
-            c, 0f, 0f, 0f, o,
-            0f, c, 0f, 0f, o,
-            0f, 0f, c, 0f, o,
-            0f, 0f, 0f, 1f, 0f
-        )))
-        return ColorMatrixColorFilter(m)
+    private fun resetZoom() {
+        engine.zoom = 1f
+        engine.panX = 0f
+        engine.panY = 0f
+        view.requestRender()
     }
 
-    private fun refresh() {
-        image.colorFilter = filter()
-    }
-
-    private fun addZoom(stage: View) {
+    private fun addZoom() {
         val scale = ScaleGestureDetector(this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScale(d: ScaleGestureDetector): Boolean {
-                    val z = (image.scaleX * d.scaleFactor).coerceIn(1f, 8f)
-                    image.scaleX = z
-                    image.scaleY = z
-                    if (z == 1f) {
-                        image.translationX = 0f
-                        image.translationY = 0f
-                    }
+                    engine.zoom = (engine.zoom * d.scaleFactor).coerceIn(1f, 8f)
+                    if (engine.zoom == 1f) resetZoom()
+                    view.requestRender()
                     return true
                 }
             })
         val drag = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onDown(e: MotionEvent) = true
             override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
-                if (image.scaleX > 1f) {
-                    image.translationX -= dx
-                    image.translationY -= dy
+                if (engine.zoom > 1f) {
+                    engine.panX -= 2f * dx / view.width
+                    engine.panY += 2f * dy / view.height
+                    view.requestRender()
                 }
                 return true
             }
@@ -158,18 +169,11 @@ class MainActivity : Activity() {
                 return true
             }
         })
-        stage.setOnTouchListener { _, e ->
+        view.setOnTouchListener { _, e ->
             scale.onTouchEvent(e)
             drag.onTouchEvent(e)
             true
         }
-    }
-
-    private fun resetZoom() {
-        image.scaleX = 1f
-        image.scaleY = 1f
-        image.translationX = 0f
-        image.translationY = 0f
     }
 
     private fun pick() {
@@ -187,39 +191,44 @@ class MainActivity : Activity() {
 
     private fun load(uri: Uri) {
         try {
-            val source = ImageDecoder.createSource(contentResolver, uri)
-            photo = ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
-                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+            var b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
                 val long = maxOf(info.size.width, info.size.height)
-                if (long > 4096) decoder.setTargetSize(
+                if (long > 4096) d.setTargetSize(
                     info.size.width * 4096 / long, info.size.height * 4096 / long)
             }
-            image.setImageBitmap(photo)
+            if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
+            engine.photo = b
+            engine.reload = true
+            engine.v = IntArray(44)
+            undo.clear()
+            redo.clear()
             resetZoom()
-            refresh()
+            fill()
         } catch (e: Exception) {
             toast("Couldn't open this photo")
         }
     }
 
     private fun export() {
-        val src = photo ?: return toast("Open a photo first")
-        try {
-            val out = Bitmap.createBitmap(src.width, src.height, Bitmap.Config.ARGB_8888)
-            val paint = Paint()
-            paint.colorFilter = filter()
-            Canvas(out).drawBitmap(src, 0f, 0f, paint)
-            val info = ContentValues()
-            info.put(MediaStore.Images.Media.DISPLAY_NAME, "SP_${System.currentTimeMillis()}.jpg")
-            info.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-            val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, info)!!
-            contentResolver.openOutputStream(uri)!!.use {
-                out.compress(Bitmap.CompressFormat.JPEG, 100, it)
+        if (engine.photo == null) return toast("Open a photo first")
+        view.queueEvent {
+            val message = try {
+                val out = engine.render()!!
+                val info = ContentValues()
+                info.put(MediaStore.Images.Media.DISPLAY_NAME, "SP_${System.currentTimeMillis()}.jpg")
+                info.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, info)!!
+                contentResolver.openOutputStream(uri)!!.use {
+                    out.compress(Bitmap.CompressFormat.JPEG, 100, it)
+                }
+                "Saved to gallery"
+            } catch (e: Throwable) {
+                "Export failed"
             }
-            toast("Saved to gallery")
-        } catch (e: Exception) {
-            toast("Export failed")
+            runOnUiThread { toast(message) }
         }
+        view.requestRender()
     }
 
     private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
