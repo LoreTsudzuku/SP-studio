@@ -2,8 +2,10 @@ package com.spstudio.app
 
 import android.content.Context
 import android.graphics.*
+import android.opengl.GLSurfaceView
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewGroup
 import android.widget.*
 import kotlin.math.*
 
@@ -12,7 +14,7 @@ class Grade {
     val wheels = Array(4) { FloatArray(3) }
     val curves = Array(8) { FloatArray(if (it < 4 || it == 7) 5 else 6) }
     val fx = IntArray(12)
-    var showEffects = false
+    var tab = 0
     @Volatile var dirty = true
     var selected = 0
     var wheel = 0
@@ -82,6 +84,120 @@ private fun bar(context: Context, low: Int, high: Int, start: Int, set: (Int) ->
         })
     }
 
+private fun findView(v: View): GLSurfaceView? = v as? GLSurfaceView
+    ?: (v as? ViewGroup)?.let { g ->
+        (0 until g.childCount).firstNotNullOfOrNull { findView(g.getChildAt(it)) }
+    }
+
+private fun scopes(full: Bitmap): List<Pair<String, Bitmap>> {
+    val w = 256
+    val h = max(1, full.height * w / full.width)
+    val px = IntArray(w * h)
+    Bitmap.createScaledBitmap(full, w, h, true).getPixels(px, 0, w, 0, 0, w, h)
+
+    fun image(width: Int, height: Int, data: IntArray) =
+        Bitmap.createBitmap(data, width, height, Bitmap.Config.ARGB_8888)
+    fun add(data: IntArray, i: Int, color: Int) {
+        val old = data[i]
+        data[i] = Color.rgb(min(255, Color.red(old) + Color.red(color)),
+            min(255, Color.green(old) + Color.green(color)),
+            min(255, Color.blue(old) + Color.blue(color)))
+    }
+
+    val count = Array(3) { IntArray(256) }
+    val wave = IntArray(w * 128) { Color.BLACK }
+    val parade = IntArray(w * 3 * 128) { Color.BLACK }
+    val vector = IntArray(w * w) { Color.BLACK }
+    val wrong = IntArray(w * h)
+    val tint = intArrayOf(Color.rgb(60, 0, 0), Color.rgb(0, 60, 0), Color.rgb(0, 0, 60))
+
+    for (i in px.indices) {
+        val p = px[i]
+        val x = i % w
+        val rgb = intArrayOf(Color.red(p), Color.green(p), Color.blue(p))
+        val y = (rgb[0] * 0.2126f + rgb[1] * 0.7152f + rgb[2] * 0.0722f).toInt().coerceIn(0, 255)
+        add(wave, (127 - y / 2) * w + x, Color.rgb(40, 60, 40))
+        for (c in 0..2) {
+            count[c][rgb[c]]++
+            add(parade, (127 - rgb[c] / 2) * w * 3 + c * w + x, tint[c])
+        }
+        val cb = ((rgb[2] - y) * 0.5389f).toInt()
+        val cr = ((rgb[0] - y) * 0.635f).toInt()
+        add(vector, (128 - cr).coerceIn(0, 255) * w + (128 + cb).coerceIn(0, 255),
+            Color.rgb(50, 50, 50))
+        val level = y * 100 / 255
+        wrong[i] = when {
+            level <= 2 -> Color.rgb(128, 0, 200)
+            level <= 10 -> Color.BLUE
+            level in 40..46 -> Color.GREEN
+            level in 52..58 -> Color.rgb(255, 130, 170)
+            level >= 98 -> Color.RED
+            level >= 90 -> Color.YELLOW
+            else -> Color.rgb(y, y, y)
+        }
+    }
+    // Skin tone reference line
+    for (r in 0 until 120) {
+        val x = 128 - (r * 0.545f).toInt()
+        val y = 128 - (r * 0.839f).toInt()
+        vector[y * w + x] = Color.rgb(255, 170, 120)
+    }
+    val top = max(1, count.maxOf { c -> (1..254).maxOf { c[it] } })
+    val histogram = IntArray(w * 128) { Color.BLACK }
+    for (c in 0..2) for (x in 0 until 256) {
+        val height = min(128, count[c][x] * 127 / top)
+        for (y in 128 - height until 128) add(histogram, y * w + x,
+            intArrayOf(Color.RED, Color.GREEN, Color.BLUE)[c])
+    }
+    return listOf(
+        "Histogram" to image(w, 128, histogram),
+        "Waveform" to image(w, 128, wave),
+        "RGB parade" to image(w * 3, 128, parade),
+        "Vectorscope" to image(w, w, vector),
+        "False color" to image(w, h, wrong))
+}
+
+private fun scopePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: () -> Unit) {
+    val holder = LinearLayout(context)
+    holder.orientation = LinearLayout.VERTICAL
+    fun label(s: String) = TextView(context).apply {
+        text = s
+        setTextColor(Color.WHITE)
+        setPadding(0, 24, 0, 8)
+    }
+    fun refresh() {
+        val view = findView(panel.rootView) ?: return
+        holder.removeAllViews()
+        holder.addView(label("Reading the photo…"))
+        view.queueEvent {
+            val result = try {
+                engine.render()?.let { scopes(it) }
+            } catch (e: Throwable) {
+                null
+            }
+            view.post {
+                holder.removeAllViews()
+                if (result == null) holder.addView(label("Open a photo, then tap Refresh"))
+                else for ((name, picture) in result) {
+                    holder.addView(label(name))
+                    holder.addView(ImageView(context).apply {
+                        setImageBitmap(picture)
+                        adjustViewBounds = true
+                    }, LinearLayout.LayoutParams(-1, -2))
+                }
+                redraw()
+            }
+        }
+        redraw()
+    }
+    panel.addView(Button(context).apply {
+        text = "Refresh"
+        setOnClickListener { refresh() }
+    })
+    panel.addView(holder)
+    panel.post { refresh() }
+}
+
 fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: () -> Unit) {
     val g = engine.grade
     fun refill() {
@@ -104,9 +220,14 @@ fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: ()
         panel.addView(HorizontalScrollView(context).apply { addView(row) })
     }
 
-    choices(listOf("Color grade", "Effects"), if (g.showEffects) 1 else 0) { g.showEffects = it == 1 }
+    choices(listOf("Color grade", "Effects", "Scopes"), g.tab) { g.tab = it }
 
-    if (g.showEffects) {
+    if (g.tab == 2) {
+        scopePanel(context, panel, engine, redraw)
+        return
+    }
+
+    if (g.tab == 1) {
         listOf("Sharpness", "Midtone detail", "Clarity", "Noise reduction", "Dehaze", "Bloom",
             "Vignette", "Grain", "Shadow tone color", "Shadow tone amount",
             "Highlight tone color", "Highlight tone amount").forEachIndexed { i, n ->
