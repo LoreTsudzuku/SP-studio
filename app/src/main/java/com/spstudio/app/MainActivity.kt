@@ -18,6 +18,11 @@ class MainActivity : Activity() {
     private lateinit var scroll: ScrollView
     private var tool = ""
     private var color = 0
+    private var erase = false
+    private var picking = false
+    private var showOverlay = true
+    private var brush = 60
+    private val strokes = ArrayDeque<Bitmap>()
     private val undo = ArrayDeque<IntArray>()
     private val redo = ArrayDeque<IntArray>()
 
@@ -35,7 +40,7 @@ class MainActivity : Activity() {
         root.addView(row(
             button("Undo") { step(undo, redo) },
             button("Redo") { step(redo, undo) },
-            button("Reset") { remember(); engine.v = IntArray(44); changed() }))
+            button("Reset") { remember(); engine.v = IntArray(47); changed() }))
 
         view = GLSurfaceView(this)
         view.setEGLContextClientVersion(2)
@@ -43,8 +48,19 @@ class MainActivity : Activity() {
         view.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
         addZoom()
         root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
-        root.addView(row(button("☀ Light") { open("Light") }, button("🌡 Color") { open("Color") },
-            button("🎨 Mixer") { open("Mixer") }))
+
+        val tools = LinearLayout(this)
+        for (name in listOf("Light", "Color", "Mixer", "Mask", "Pick")) {
+            val b = button(name) {
+                if (name == "Pick") {
+                    picking = true
+                    toast("Tap a color in the photo")
+                } else open(name)
+            }
+            b.textSize = 12f
+            tools.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        root.addView(tools)
 
         panel = column()
         panel.setPadding(32, 16, 32, 16)
@@ -96,13 +112,22 @@ class MainActivity : Activity() {
 
     private fun fill() {
         panel.removeAllViews()
+        engine.overlay = tool == "Mask" && showOverlay
+        view.requestRender()
+        if (tool == "Mask") maskPanel()
         if (tool == "Light") listOf("Exposure", "Brightness", "Contrast", "Pivot", "Highlights",
             "Shadows", "Whites", "Blacks", "Midtones", "Black point", "White point",
             "Tone compression", "Highlight recovery", "Shadow recovery")
             .forEachIndexed { i, n -> slider(n, i) }
-        if (tool == "Color") listOf("Temperature", "Tint", "Saturation", "Vibrance",
-            "Color boost", "Hue rotation")
-            .forEachIndexed { i, n -> slider(n, 14 + i) }
+        if (tool == "Color") {
+            panel.addView(row(
+                button("Fix color cast") { fixCast() },
+                button("Split view") { engine.split = !engine.split; view.requestRender() }))
+            listOf("Temperature", "Tint", "Saturation", "Vibrance", "Color boost", "Hue rotation")
+                .forEachIndexed { i, n -> slider(n, 14 + i) }
+            listOf("Cyan / Red", "Magenta / Green", "Yellow / Blue")
+                .forEachIndexed { i, n -> slider(n, 44 + i) }
+        }
         if (tool == "Mixer") {
             val names = listOf("Red", "Orange", "Yellow", "Green", "Cyan", "Blue", "Purple", "Magenta")
             val colors = LinearLayout(this)
@@ -137,6 +162,39 @@ class MainActivity : Activity() {
         panel.addView(bar)
     }
 
+    private fun maskPanel() {
+        panel.addView(row(
+            button(if (erase) "Paint" else "● Paint") { erase = false; fill() },
+            button(if (erase) "● Erase" else "Erase") { erase = true; fill() },
+            button("Overlay") { showOverlay = !showOverlay; fill() },
+            button("Undo stroke") { undoStroke() }))
+        maskSlider("Brush size", 10, 200, brush) { brush = it }
+        listOf("Exposure", "Contrast", "Saturation", "Temperature", "Hue shift")
+            .forEachIndexed { i, n -> maskSlider("Mask $n", -100, 100, engine.m[i]) { engine.m[i] = it } }
+    }
+
+    private fun maskSlider(name: String, low: Int, high: Int, start: Int, set: (Int) -> Unit) {
+        val label = TextView(this)
+        label.setTextColor(Color.WHITE)
+        label.text = "$name  $start"
+        val bar = SeekBar(this)
+        bar.min = low
+        bar.max = high
+        bar.progress = start
+        bar.setPadding(32, 16, 32, 32)
+        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
+                set(p)
+                label.text = "$name  $p"
+                view.requestRender()
+            }
+            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStopTrackingTouch(s: SeekBar) {}
+        })
+        panel.addView(label)
+        panel.addView(bar)
+    }
+
     private fun resetZoom() {
         engine.zoom = 1f
         engine.panX = 0f
@@ -165,15 +223,113 @@ class MainActivity : Activity() {
                 return true
             }
             override fun onDoubleTap(e: MotionEvent): Boolean {
-                resetZoom()
+                if (tool != "Mask") resetZoom()
                 return true
             }
         })
+        var last: PointF? = null
+        var multi = false
         view.setOnTouchListener { _, e ->
             scale.onTouchEvent(e)
-            drag.onTouchEvent(e)
+            val action = e.actionMasked
+            if (action == MotionEvent.ACTION_DOWN) multi = false
+            if (e.pointerCount > 1 && !multi) {
+                multi = true
+                if (last != null) undoStroke()
+                last = null
+            }
+            val painting = tool == "Mask" && !picking
+            if (painting && !multi) {
+                val p = toImage(e.x, e.y)
+                val mask = engine.mask
+                if (p != null && mask != null) {
+                    if (action == MotionEvent.ACTION_DOWN) {
+                        strokes.addLast(mask.copy(Bitmap.Config.ARGB_8888, true))
+                        if (strokes.size > 10) strokes.removeFirst()
+                        last = p
+                    }
+                    last?.let { paint(it, p) }
+                    last = p
+                }
+            }
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) last = null
+            if (picking) {
+                if (action == MotionEvent.ACTION_UP && !multi) pickColor(e.x, e.y)
+            } else if (!painting || multi) drag.onTouchEvent(e)
             true
         }
+    }
+
+    private fun fit(): Pair<Float, Float>? {
+        val p = engine.photo ?: return null
+        val s = minOf(view.width.toFloat() / p.width, view.height.toFloat() / p.height)
+        return p.width * s / view.width to p.height * s / view.height
+    }
+
+    // Screen point to photo position (0 to 1)
+    private fun toImage(x: Float, y: Float): PointF? {
+        val (fx, fy) = fit() ?: return null
+        val ax = (2 * x / view.width - 1 - engine.panX) / (fx * engine.zoom)
+        val ay = (1 - 2 * y / view.height - engine.panY) / (fy * engine.zoom)
+        return PointF((ax + 1) / 2, (1 - ay) / 2)
+    }
+
+    private fun paint(a: PointF, b: PointF) {
+        val mask = engine.mask ?: return
+        val (fx, _) = fit() ?: return
+        val size = brush / (view.width * fx * engine.zoom) * mask.width
+        val pen = Paint(Paint.ANTI_ALIAS_FLAG)
+        pen.style = Paint.Style.STROKE
+        pen.strokeCap = Paint.Cap.ROUND
+        pen.strokeWidth = size
+        pen.maskFilter = BlurMaskFilter(maxOf(1f, size * 0.2f), BlurMaskFilter.Blur.NORMAL)
+        if (erase) pen.xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR)
+        Canvas(mask).drawLine(a.x * mask.width, a.y * mask.height,
+            b.x * mask.width + 0.1f, b.y * mask.height, pen)
+        engine.maskDirty = true
+        view.requestRender()
+    }
+
+    private fun undoStroke() {
+        engine.mask = strokes.removeLastOrNull() ?: return
+        engine.maskDirty = true
+        view.requestRender()
+    }
+
+    private fun pickColor(x: Float, y: Float) {
+        picking = false
+        val photo = engine.photo ?: return
+        val p = toImage(x, y) ?: return
+        if (p.x < 0 || p.x >= 1 || p.y < 0 || p.y >= 1) return
+        val hsv = FloatArray(3)
+        Color.colorToHSV(photo.getPixel((p.x * photo.width).toInt(), (p.y * photo.height).toInt()), hsv)
+        val hues = listOf(0, 30, 60, 120, 180, 240, 275, 315)
+        color = hues.indices.minByOrNull {
+            val d = kotlin.math.abs(hsv[0] - hues[it])
+            minOf(d, 360 - d)
+        }!!
+        tool = "Mixer"
+        scroll.visibility = View.VISIBLE
+        fill()
+    }
+
+    private fun fixCast() {
+        val p = engine.photo ?: return
+        val small = Bitmap.createScaledBitmap(p, 64, 64, true)
+        var r = 0f
+        var g = 0f
+        var b = 0f
+        for (x in 0 until 64) for (y in 0 until 64) {
+            val c = small.getPixel(x, y)
+            r += Color.red(c)
+            g += Color.green(c)
+            b += Color.blue(c)
+        }
+        val n = 64 * 64 * 255f
+        remember()
+        engine.v[14] = ((b - r) / n / 0.24f * 100).toInt().coerceIn(-100, 100)
+        engine.v[15] = ((g - (r + b) / 2) / n / 0.1f * 100).toInt().coerceIn(-100, 100)
+        changed()
     }
 
     private fun pick() {
@@ -198,9 +354,15 @@ class MainActivity : Activity() {
                     info.size.width * 4096 / long, info.size.height * 4096 / long)
             }
             if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
+            val k = minOf(1f, 1024f / maxOf(b.width, b.height))
+            engine.mask = Bitmap.createBitmap(maxOf(1, (b.width * k).toInt()),
+                maxOf(1, (b.height * k).toInt()), Bitmap.Config.ARGB_8888)
             engine.photo = b
+            engine.maskDirty = true
             engine.reload = true
-            engine.v = IntArray(44)
+            engine.v = IntArray(47)
+            engine.m = IntArray(5)
+            strokes.clear()
             undo.clear()
             redo.clear()
             resetZoom()
