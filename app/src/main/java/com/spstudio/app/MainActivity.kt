@@ -1,8 +1,10 @@
 package com.spstudio.app
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.ContentValues
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.*
 import android.net.Uri
 import android.opengl.GLSurfaceView
@@ -10,26 +12,31 @@ import android.os.Bundle
 import android.provider.MediaStore
 import android.view.*
 import android.widget.*
+import kotlin.math.*
 
 class MainActivity : Activity() {
     private val engine = Engine()
     private lateinit var view: GLSurfaceView
+    private lateinit var over: View
+    private lateinit var side: LinearLayout
     private lateinit var panel: LinearLayout
     private lateinit var scroll: ScrollView
+    private val toolButtons = mutableMapOf<String, Button>()
     private var original: Bitmap? = null
-    private var baseMask: Bitmap? = null
     private var geo = Geometry()
+    private var shownMatrix = Matrix()
     private var lut: Lut? = null
     private var lutAmount = 100
     private var format = 0
     private var quality = 100
     private var tool = ""
     private var color = 0
+    private var current = 0
     private var erase = false
     private var picking = false
     private var showOverlay = true
     private var brush = 60
-    private val strokes = ArrayDeque<Bitmap>()
+    private val strokes = ArrayDeque<Pair<MaskLayer, Bitmap>>()
     private val undo = ArrayDeque<IntArray>()
     private val redo = ArrayDeque<IntArray>()
 
@@ -40,7 +47,7 @@ class MainActivity : Activity() {
         val before = button("Before") {}
         before.setOnTouchListener { _, e ->
             engine.before = e.action != MotionEvent.ACTION_UP && e.action != MotionEvent.ACTION_CANCEL
-            view.requestRender()
+            redraw()
             true
         }
         root.addView(row(button("Open") { pick(1) }, before, button("Export") { export() }))
@@ -53,22 +60,34 @@ class MainActivity : Activity() {
         view.setEGLContextClientVersion(2)
         view.setRenderer(engine)
         view.renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-        addZoom()
-        root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
+        over = object : View(this) {
+            override fun onDraw(c: Canvas) = drawGuides(c)
+        }
+        side = column()
+        val stage = FrameLayout(this)
+        stage.addView(view, FrameLayout.LayoutParams(-1, -1))
+        stage.addView(over, FrameLayout.LayoutParams(-1, -1))
+        stage.addView(side, FrameLayout.LayoutParams(150, -2, Gravity.END or Gravity.CENTER_VERTICAL))
+        addTouch()
+        root.addView(stage, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val tools = LinearLayout(this)
         for (name in listOf("Crop", "Light", "Color", "Mixer", "Grade", "Mask", "Pick", "Files")) {
             val b = button(name) {
                 if (name == "Pick") {
+                    if (tool == "Crop") open("Crop")
                     picking = true
+                    highlight()
                     toast("Tap a color in the photo")
                 } else open(name)
             }
             b.textSize = 11f
             b.setPadding(0, 0, 0, 0)
+            toolButtons[name] = b
             tools.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
         }
         root.addView(tools)
+        highlight()
 
         panel = column()
         panel.setPadding(32, 16, 32, 16)
@@ -82,6 +101,47 @@ class MainActivity : Activity() {
     override fun onPause() { super.onPause(); view.onPause() }
     override fun onResume() { super.onResume(); view.onResume() }
 
+    // Double-tap any slider to reset it
+    private val taps by lazy {
+        GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDoubleTapEvent(e: MotionEvent): Boolean {
+                if (e.actionMasked == MotionEvent.ACTION_UP)
+                    findBar(panel, e.rawX, e.rawY)?.let { bar -> bar.post { resetBar(bar) } }
+                return true
+            }
+        })
+    }
+
+    override fun dispatchTouchEvent(e: MotionEvent): Boolean {
+        val handled = super.dispatchTouchEvent(e)
+        taps.onTouchEvent(e)
+        return handled
+    }
+
+    private fun findBar(v: View, x: Float, y: Float): SeekBar? {
+        if (v is SeekBar) {
+            val at = IntArray(2)
+            v.getLocationOnScreen(at)
+            val inside = x >= at[0] && x <= at[0] + v.width && y >= at[1] && y <= at[1] + v.height
+            return if (inside && v.isShown) v else null
+        }
+        if (v is ViewGroup) for (i in 0 until v.childCount)
+            findBar(v.getChildAt(i), x, y)?.let { return it }
+        return null
+    }
+
+    private fun resetBar(bar: SeekBar) {
+        val target = bar.tag as? Int ?: 0
+        if (target < bar.min || target > bar.max) return
+        val part = (target - bar.min).toFloat() / (bar.max - bar.min)
+        val x = bar.paddingLeft + part * (bar.width - bar.paddingLeft - bar.paddingRight)
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val e = MotionEvent.obtain(0, 0, action, x, bar.height / 2f, 0)
+            bar.onTouchEvent(e)
+            e.recycle()
+        }
+    }
+
     private fun column() = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
     private fun row(vararg items: View) = LinearLayout(this).apply {
@@ -92,6 +152,20 @@ class MainActivity : Activity() {
         text = label
         isAllCaps = false
         setOnClickListener { action() }
+    }
+
+    private fun highlight() {
+        for ((name, b) in toolButtons) {
+            val on = if (name == "Pick") picking else name == tool
+            b.backgroundTintList = ColorStateList.valueOf(
+                if (on) Color.rgb(245, 197, 66) else Color.rgb(90, 91, 95))
+            b.setTextColor(if (on) Color.BLACK else Color.WHITE)
+        }
+    }
+
+    private fun redraw() {
+        view.requestRender()
+        over.invalidate()
     }
 
     private fun remember() {
@@ -109,20 +183,24 @@ class MainActivity : Activity() {
 
     private fun changed() {
         fill()
-        view.requestRender()
+        redraw()
     }
 
     private fun open(name: String) {
+        val was = tool
         tool = if (tool == name) "" else name
         scroll.visibility = if (tool.isEmpty()) View.GONE else View.VISIBLE
+        if (was == "Crop" || tool == "Crop") rebuild()
         fill()
     }
 
     private fun fill() {
+        if (tool == "Mask" && engine.layers.isEmpty() && original != null) addMask(false)
         panel.removeAllViews()
-        if (tool == "Grade") gradePanel(this, panel, engine) { view.requestRender() }
-        engine.overlay = tool == "Mask" && showOverlay
-        view.requestRender()
+        side.removeAllViews()
+        engine.selected = if (tool == "Mask" && showOverlay) current else -1
+        highlight()
+        if (tool == "Grade") gradePanel(this, panel, engine) { redraw() }
         if (tool == "Crop") cropPanel()
         if (tool == "Mask") maskPanel()
         if (tool == "Files") filesPanel()
@@ -133,7 +211,7 @@ class MainActivity : Activity() {
         if (tool == "Color") {
             panel.addView(row(
                 button("Fix color cast") { fixCast() },
-                button("Split view") { engine.split = !engine.split; view.requestRender() }))
+                button("Split view") { engine.split = !engine.split; redraw() }))
             listOf("Temperature", "Tint", "Saturation", "Vibrance", "Color boost", "Hue rotation")
                 .forEachIndexed { i, n -> slider(n, 14 + i) }
             listOf("Cyan / Red", "Magenta / Green", "Yellow / Blue")
@@ -149,111 +227,11 @@ class MainActivity : Activity() {
             listOf("Hue", "Saturation", "Luminance")
                 .forEachIndexed { k, n -> slider("${names[color]} $n", 20 + color * 3 + k) }
         }
-    }
-
-    private fun filesPanel() {
-        panel.addView(row(
-            button("Import .cube LUT") { pick(2) },
-            button("Remove LUT") { lut = null; applyGeo {} }))
-        var pending = lutAmount
-        rangeSlider("LUT intensity", 0, 100, lutAmount, { pending = it }) {
-            applyGeo { lutAmount = pending }
-        }
-        panel.addView(row(*listOf("JPEG", "PNG", "WebP").mapIndexed { i, n ->
-            button(if (format == i) "● $n" else n) { format = i; fill() }
-        }.toTypedArray()))
-        rangeSlider("Quality (JPEG and WebP)", 50, 100, quality, { quality = it })
-    }
-
-    private fun cropPanel() {
-        val ratios = LinearLayout(this)
-        for ((name, value) in listOf("Original" to 0f, "1:1" to 1f, "4:5" to 0.8f,
-            "5:4" to 1.25f, "3:2" to 1.5f, "2:3" to 2f / 3, "16:9" to 16f / 9, "9:16" to 9f / 16))
-            ratios.addView(button(if (geo.ratio == value) "● $name" else name) {
-                applyGeo { geo.ratio = value }
-            })
-        panel.addView(HorizontalScrollView(this).apply { addView(ratios) })
-        panel.addView(row(
-            button("Rotate") { applyGeo { geo.turns = (geo.turns + 1) % 4 } },
-            button("Flip") { applyGeo { geo.flip = !geo.flip } },
-            button("Auto level") { autoLevel() },
-            button("Reset crop") { applyGeo { geo = Geometry() } }))
-        geoSlider("Straighten", -100, 100, (geo.straight / 15 * 100).toInt()) { geo.straight = it * 0.15f }
-        geoSlider("Vertical perspective", -100, 100, geo.vertical) { geo.vertical = it }
-        geoSlider("Horizontal perspective", -100, 100, geo.horizontal) { geo.horizontal = it }
-        geoSlider("Crop size", 20, 100, geo.size) { geo.size = it }
-        geoSlider("Move left / right", -100, 100, geo.x) { geo.x = it }
-        geoSlider("Move up / down", -100, 100, geo.y) { geo.y = it }
-    }
-
-    // Applies when the finger lifts
-    private fun geoSlider(name: String, low: Int, high: Int, start: Int, set: (Int) -> Unit) {
-        var pending = start
-        rangeSlider(name, low, high, start, { pending = it }) { applyGeo { set(pending) } }
-    }
-
-    private fun autoLevel() {
-        val src = original ?: return
-        applyGeo {
-            geo.straight = 0f
-            val (m, w, h) = geo.build(src.width, src.height)
-            geo.straight = geo.tilt(render(src, m, w, h))
-        }
-    }
-
-    private fun render(src: Bitmap, m: Matrix, w: Int, h: Int): Bitmap {
-        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        Canvas(out).drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
-        return out
-    }
-
-    private fun maskMatrix(m: Matrix, k: Float) = Matrix().apply {
-        setScale(1 / k, 1 / k)
-        postConcat(m)
-        postScale(k, k)
-    }
-
-    private fun applyGeo(change: () -> Unit) {
-        val src = original ?: return
-        val base = baseMask ?: return
-        val mask = engine.mask ?: return
-        val k = base.width.toFloat() / src.width
-        // Save the current mask back onto the full photo
-        val back = Matrix()
-        maskMatrix(geo.build(src.width, src.height).first, k).invert(back)
-        val copy = Paint(Paint.FILTER_BITMAP_FLAG)
-        copy.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
-        Canvas(base).drawBitmap(mask, back, copy)
-        change()
-        val (m, w, h) = geo.build(src.width, src.height)
-        engine.mask = render(base, maskMatrix(m, k),
-            maxOf(1, (w * k).toInt()), maxOf(1, (h * k).toInt()))
-        val shaped = render(src, m, w, h)
-        engine.photo = lut?.apply(shaped, lutAmount / 100f) ?: shaped
-        engine.maskDirty = true
-        engine.reload = true
-        strokes.clear()
-        resetZoom()
-        fill()
-    }
-
-    private fun slider(name: String, index: Int) {
-        rangeSlider(name, -100, 100, engine.v[index], { engine.v[index] = it }, begin = { remember() })
-    }
-
-    private fun maskPanel() {
-        panel.addView(row(
-            button(if (erase) "Paint" else "● Paint") { erase = false; fill() },
-            button(if (erase) "● Erase" else "Erase") { erase = true; fill() },
-            button("Overlay") { showOverlay = !showOverlay; fill() },
-            button("Undo stroke") { undoStroke() }))
-        rangeSlider("Brush size", 10, 200, brush, { brush = it })
-        listOf("Exposure", "Contrast", "Saturation", "Temperature", "Hue shift")
-            .forEachIndexed { i, n -> rangeSlider("Mask $n", -100, 100, engine.m[i], { engine.m[i] = it }) }
+        redraw()
     }
 
     private fun rangeSlider(name: String, low: Int, high: Int, start: Int, set: (Int) -> Unit,
-                            begin: () -> Unit = {}, done: () -> Unit = {}) {
+                            def: Int = 0, begin: () -> Unit = {}, done: () -> Unit = {}) {
         val label = TextView(this)
         label.setTextColor(Color.WHITE)
         label.text = "$name  $start"
@@ -261,13 +239,14 @@ class MainActivity : Activity() {
         bar.min = low
         bar.max = high
         bar.progress = start
+        bar.tag = def
         bar.setPadding(32, 16, 32, 32)
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
                 if (!user) return
                 set(p)
                 label.text = "$name  $p"
-                view.requestRender()
+                redraw()
             }
             override fun onStartTrackingTouch(s: SeekBar) = begin()
             override fun onStopTrackingTouch(s: SeekBar) = done()
@@ -276,92 +255,202 @@ class MainActivity : Activity() {
         panel.addView(bar)
     }
 
-    private fun rangeSlider(name: String, low: Int, high: Int, start: Int,
-                            set: (Int) -> Unit, done: () -> Unit) {
-        rangeSlider(name, low, high, start, set, {}, done)
+    private fun slider(name: String, index: Int) =
+        rangeSlider(name, -100, 100, engine.v[index], { engine.v[index] = it }, begin = { remember() })
+
+    private fun filesPanel() {
+        panel.addView(row(
+            button("Import .cube LUT") { pick(2) },
+            button("Remove LUT") { lut = null; rebuild() }))
+        var pending = lutAmount
+        rangeSlider("LUT intensity", 0, 100, lutAmount, { pending = it }, def = 100,
+            done = { lutAmount = pending; rebuild() })
+        panel.addView(row(*listOf("JPEG", "PNG", "WebP").mapIndexed { i, n ->
+            button(if (format == i) "● $n" else n) { format = i; fill() }
+        }.toTypedArray()))
+        rangeSlider("Quality (JPEG and WebP)", 50, 100, quality, { quality = it }, def = 100)
     }
 
-    private fun resetZoom() {
-        engine.zoom = 1f
-        engine.panX = 0f
-        engine.panY = 0f
-        view.requestRender()
+    // ---------- Crop ----------
+
+    private fun cropPanel() {
+        val ratios = LinearLayout(this)
+        for ((name, value) in listOf("Full" to 0f, "1:1" to 1f, "4:5" to 0.8f, "5:4" to 1.25f,
+            "3:2" to 1.5f, "2:3" to 2f / 3, "16:9" to 16f / 9, "9:16" to 9f / 16))
+            ratios.addView(button(name) { setRatio(value) })
+        ratios.addView(button("Type ratio") { askRatio() })
+        panel.addView(HorizontalScrollView(this).apply { addView(ratios) })
+        panel.addView(row(
+            button("Rotate") {
+                geo.turns = (geo.turns + 1) % 4
+                geo.box = RectF(0f, 0f, 1f, 1f)
+                rebuild(); fill()
+            },
+            button("Flip") { geo.flip = !geo.flip; rebuild() },
+            button("Auto level") { autoLevel() },
+            button("Reset crop") { geo = Geometry(); rebuild(); fill() }))
+        geoSlider("Straighten", (geo.straight / 0.15f).roundToInt()) { geo.straight = it * 0.15f }
+        geoSlider("Vertical perspective", geo.vertical) { geo.vertical = it }
+        geoSlider("Horizontal perspective", geo.horizontal) { geo.horizontal = it }
+        panel.addView(button("Done") { open("Crop") })
     }
 
-    private fun addZoom() {
-        val scale = ScaleGestureDetector(this,
-            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-                override fun onScale(d: ScaleGestureDetector): Boolean {
-                    engine.zoom = (engine.zoom * d.scaleFactor).coerceIn(1f, 8f)
-                    if (engine.zoom == 1f) resetZoom()
-                    view.requestRender()
-                    return true
-                }
+    private fun geoSlider(name: String, start: Int, set: (Int) -> Unit) {
+        var pending = start
+        rangeSlider(name, -100, 100, start, { pending = it }, done = { set(pending); rebuild() })
+    }
+
+    private fun setRatio(ratio: Float) {
+        val src = original ?: return
+        val (w, h) = geo.frame(src.width, src.height)
+        var bw = 1f
+        var bh = 1f
+        if (ratio > 0) {
+            if (w / h > ratio) bw = h * ratio / w else bh = w / ratio / h
+        }
+        geo.box = RectF((1 - bw) / 2, (1 - bh) / 2, (1 + bw) / 2, (1 + bh) / 2)
+        redraw()
+    }
+
+    private fun askRatio() {
+        val input = EditText(this)
+        input.hint = "Example 7:5"
+        AlertDialog.Builder(this).setTitle("Width:Height").setView(input)
+            .setPositiveButton("OK") { _, _ ->
+                val p = input.text.toString().split(":").mapNotNull { it.trim().toFloatOrNull() }
+                if (p.size == 2 && p[0] > 0 && p[1] > 0) setRatio(p[0] / p[1])
+                else toast("Type it like 7:5")
+            }.show()
+    }
+
+    private fun autoLevel() {
+        val src = original ?: return
+        geo.straight = 0f
+        val (m, w, h) = geo.build(src.width, src.height, true)
+        geo.straight = geo.tilt(render(src, m, w, h))
+        rebuild()
+        fill()
+    }
+
+    // ---------- Building the photo and masks ----------
+
+    private fun render(src: Bitmap, m: Matrix, w: Int, h: Int): Bitmap {
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        Canvas(out).drawBitmap(src, m, Paint(Paint.FILTER_BITMAP_FLAG))
+        return out
+    }
+
+    private fun maskScale(src: Bitmap) = minOf(1f, 1024f / maxOf(src.width, src.height))
+
+    private fun maskMatrix(m: Matrix, k: Float) = Matrix().apply {
+        setScale(1 / k, 1 / k)
+        postConcat(m)
+        postScale(k, k)
+    }
+
+    private fun blank(w: Float, h: Float) = Bitmap.createBitmap(
+        maxOf(1, w.toInt()), maxOf(1, h.toInt()), Bitmap.Config.ARGB_8888)
+
+    private fun rebuild() {
+        val src = original ?: return
+        val old = engine.photo ?: src
+        val k = maskScale(src)
+        val (m, w, h) = geo.build(src.width, src.height, tool == "Crop")
+        for (layer in engine.layers) {
+            if (layer.linear) {
+                val p = floatArrayOf(layer.a.x * old.width, layer.a.y * old.height,
+                    layer.b.x * old.width, layer.b.y * old.height)
+                val back = Matrix()
+                shownMatrix.invert(back)
+                back.mapPoints(p)
+                m.mapPoints(p)
+                layer.a.set(p[0] / w, p[1] / h)
+                layer.b.set(p[2] / w, p[3] / h)
+                layer.shown = blank(w * k, h * k)
+                paintLinear(layer)
+            } else {
+                // Keep the brush strokes on the full photo, then reshape
+                val back = Matrix()
+                maskMatrix(shownMatrix, k).invert(back)
+                val copy = Paint(Paint.FILTER_BITMAP_FLAG)
+                copy.xfermode = PorterDuffXfermode(PorterDuff.Mode.SRC)
+                Canvas(layer.full).drawBitmap(layer.shown, back, copy)
+                layer.shown = render(layer.full, maskMatrix(m, k),
+                    maxOf(1, (w * k).toInt()), maxOf(1, (h * k).toInt()))
+            }
+        }
+        shownMatrix = m
+        val shaped = render(src, m, w, h)
+        engine.photo = lut?.apply(shaped, lutAmount / 100f) ?: shaped
+        engine.maskDirty = true
+        engine.reload = true
+        strokes.clear()
+        resetZoom()
+    }
+
+    // ---------- Masks ----------
+
+    private fun addMask(linear: Boolean) {
+        val src = original ?: return
+        val photo = engine.photo ?: return
+        if (engine.layers.size >= 4) return toast("4 masks is the limit for now")
+        val k = maskScale(src)
+        val layer = MaskLayer(linear, blank(src.width * k, src.height * k),
+            blank(photo.width * k, photo.height * k))
+        if (linear) paintLinear(layer)
+        engine.layers = engine.layers + layer
+        current = engine.layers.size - 1
+        engine.maskDirty = true
+    }
+
+    private fun paintLinear(layer: MaskLayer) {
+        val w = layer.shown.width.toFloat()
+        val h = layer.shown.height.toFloat()
+        layer.shown.eraseColor(Color.TRANSPARENT)
+        val paint = Paint()
+        paint.shader = LinearGradient(layer.a.x * w, layer.a.y * h, layer.b.x * w, layer.b.y * h,
+            Color.BLACK, Color.TRANSPARENT, Shader.TileMode.CLAMP)
+        Canvas(layer.shown).drawPaint(paint)
+    }
+
+    private fun maskPanel() {
+        engine.layers.forEachIndexed { i, layer ->
+            val name = "${i + 1} ${if (layer.linear) "Line" else "Brush"}"
+            val b = button(name) { current = i; fill() }
+            b.textSize = 11f
+            if (i == current) {
+                b.backgroundTintList = ColorStateList.valueOf(Color.rgb(245, 197, 66))
+                b.setTextColor(Color.BLACK)
+            }
+            side.addView(b)
+        }
+        side.addView(button("+Brush") { addMask(false); fill() }.apply { textSize = 11f })
+        side.addView(button("+Line") { addMask(true); fill() }.apply { textSize = 11f })
+
+        val layer = engine.layers.getOrNull(current) ?: return
+        val buttons = mutableListOf<View>(
+            button("Overlay") { showOverlay = !showOverlay; fill() },
+            button("Delete mask") {
+                engine.layers = engine.layers - layer
+                current = maxOf(0, current - 1)
+                strokes.clear()
+                engine.maskDirty = true
+                if (engine.layers.isEmpty()) open("Mask") else fill()
             })
-        val drag = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
-            override fun onDown(e: MotionEvent) = true
-            override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
-                if (engine.zoom > 1f) {
-                    engine.panX -= 2f * dx / view.width
-                    engine.panY += 2f * dy / view.height
-                    view.requestRender()
-                }
-                return true
-            }
-            override fun onDoubleTap(e: MotionEvent): Boolean {
-                if (tool != "Mask") resetZoom()
-                return true
-            }
-        })
-        var last: PointF? = null
-        var multi = false
-        view.setOnTouchListener { _, e ->
-            scale.onTouchEvent(e)
-            val action = e.actionMasked
-            if (action == MotionEvent.ACTION_DOWN) multi = false
-            if (e.pointerCount > 1 && !multi) {
-                multi = true
-                if (last != null) undoStroke()
-                last = null
-            }
-            val painting = tool == "Mask" && !picking
-            if (painting && !multi) {
-                val p = toImage(e.x, e.y)
-                val mask = engine.mask
-                if (p != null && mask != null) {
-                    if (action == MotionEvent.ACTION_DOWN) {
-                        strokes.addLast(mask.copy(Bitmap.Config.ARGB_8888, true))
-                        if (strokes.size > 10) strokes.removeFirst()
-                        last = p
-                    }
-                    last?.let { paint(it, p) }
-                    last = p
-                }
-            }
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) last = null
-            if (picking) {
-                if (action == MotionEvent.ACTION_UP && !multi) pickColor(e.x, e.y)
-            } else if (!painting || multi) drag.onTouchEvent(e)
-            true
+        if (!layer.linear) {
+            buttons.add(0, button(if (erase) "● Erase" else "Erase") { erase = !erase; fill() })
+            buttons.add(1, button("Undo stroke") { undoStroke() })
+        }
+        panel.addView(row(*buttons.toTypedArray()))
+        rangeSlider("Mask intensity", 0, 100, layer.amount, { layer.amount = it }, def = 100)
+        if (!layer.linear) rangeSlider("Brush size", 10, 200, brush, { brush = it }, def = 60)
+        listOf("Exposure", "Contrast", "Saturation", "Temperature", "Hue shift").forEachIndexed { i, n ->
+            rangeSlider("Mask $n", -100, 100, layer.v[i], { layer.v[i] = it })
         }
     }
 
-    private fun fit(): Pair<Float, Float>? {
-        val p = engine.photo ?: return null
-        val s = minOf(view.width.toFloat() / p.width, view.height.toFloat() / p.height)
-        return p.width * s / view.width to p.height * s / view.height
-    }
-
-    // Screen point to photo position (0 to 1)
-    private fun toImage(x: Float, y: Float): PointF? {
-        val (fx, fy) = fit() ?: return null
-        val ax = (2 * x / view.width - 1 - engine.panX) / (fx * engine.zoom)
-        val ay = (1 - 2 * y / view.height - engine.panY) / (fy * engine.zoom)
-        return PointF((ax + 1) / 2, (1 - ay) / 2)
-    }
-
-    private fun paint(a: PointF, b: PointF) {
-        val mask = engine.mask ?: return
+    private fun paint(layer: MaskLayer, a: PointF, b: PointF) {
+        val mask = layer.shown
         val (fx, _) = fit() ?: return
         val size = brush / (view.width * fx * engine.zoom) * mask.width
         val pen = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -373,17 +462,198 @@ class MainActivity : Activity() {
         Canvas(mask).drawLine(a.x * mask.width, a.y * mask.height,
             b.x * mask.width + 0.1f, b.y * mask.height, pen)
         engine.maskDirty = true
-        view.requestRender()
+        redraw()
     }
 
     private fun undoStroke() {
-        engine.mask = strokes.removeLastOrNull() ?: return
+        val (layer, saved) = strokes.removeLastOrNull() ?: return
+        layer.shown = saved
         engine.maskDirty = true
-        view.requestRender()
+        redraw()
+    }
+
+    // ---------- Screen ----------
+
+    private fun fit(): Pair<Float, Float>? {
+        val p = engine.photo ?: return null
+        val s = minOf(view.width.toFloat() / p.width, view.height.toFloat() / p.height)
+        return p.width * s / view.width to p.height * s / view.height
+    }
+
+    private fun toImage(x: Float, y: Float): PointF? {
+        val (fx, fy) = fit() ?: return null
+        val ax = (2 * x / view.width - 1 - engine.panX) / (fx * engine.zoom)
+        val ay = (1 - 2 * y / view.height - engine.panY) / (fy * engine.zoom)
+        return PointF((ax + 1) / 2, (1 - ay) / 2)
+    }
+
+    private fun toScreen(x: Float, y: Float): PointF {
+        val (fx, fy) = fit() ?: return PointF()
+        val nx = (x * 2 - 1) * fx * engine.zoom + engine.panX
+        val ny = (1 - y * 2) * fy * engine.zoom + engine.panY
+        return PointF((nx + 1) / 2 * view.width, (1 - ny) / 2 * view.height)
+    }
+
+    private fun drawGuides(c: Canvas) {
+        if (engine.photo == null) return
+        val line = Paint(Paint.ANTI_ALIAS_FLAG)
+        line.color = Color.WHITE
+        line.strokeWidth = 4f
+        line.style = Paint.Style.STROKE
+        val dot = Paint(Paint.ANTI_ALIAS_FLAG)
+        dot.color = Color.WHITE
+        if (tool == "Crop") {
+            val a = toScreen(geo.box.left, geo.box.top)
+            val b = toScreen(geo.box.right, geo.box.bottom)
+            c.drawRect(a.x, a.y, b.x, b.y, line)
+            for (i in 1..2) {
+                val x = a.x + (b.x - a.x) * i / 3
+                val y = a.y + (b.y - a.y) * i / 3
+                c.drawLine(x, a.y, x, b.y, line)
+                c.drawLine(a.x, y, b.x, y, line)
+            }
+            for (x in listOf(a.x, b.x)) for (y in listOf(a.y, b.y)) c.drawCircle(x, y, 22f, dot)
+        }
+        val layer = engine.layers.getOrNull(current)
+        if (tool == "Mask" && layer != null && layer.linear) {
+            val a = toScreen(layer.a.x, layer.a.y)
+            val b = toScreen(layer.b.x, layer.b.y)
+            val d = maxOf(1f, hypot(b.x - a.x, b.y - a.y))
+            val px = -(b.y - a.y) / d * 2000
+            val py = (b.x - a.x) / d * 2000
+            val mid = PointF((a.x + b.x) / 2, (a.y + b.y) / 2)
+            for (p in listOf(a, mid, b)) {
+                c.drawLine(p.x - px, p.y - py, p.x + px, p.y + py, line)
+                c.drawCircle(p.x, p.y, 26f, dot)
+            }
+        }
+    }
+
+    private fun resetZoom() {
+        engine.zoom = 1f
+        engine.panX = 0f
+        engine.panY = 0f
+        redraw()
+    }
+
+    private fun addTouch() {
+        val scale = ScaleGestureDetector(this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    if (tool == "Crop") return true
+                    engine.zoom = (engine.zoom * d.scaleFactor).coerceIn(1f, 8f)
+                    if (engine.zoom == 1f) resetZoom()
+                    redraw()
+                    return true
+                }
+            })
+        val drag = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent) = true
+            override fun onScroll(a: MotionEvent?, b: MotionEvent, dx: Float, dy: Float): Boolean {
+                if (engine.zoom > 1f) {
+                    engine.panX -= 2f * dx / view.width
+                    engine.panY += 2f * dy / view.height
+                    redraw()
+                }
+                return true
+            }
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (tool != "Mask") resetZoom()
+                return true
+            }
+        })
+        var last: PointF? = null
+        var multi = false
+        var grab = ""
+        view.setOnTouchListener { _, e ->
+            scale.onTouchEvent(e)
+            val action = e.actionMasked
+            val down = action == MotionEvent.ACTION_DOWN
+            val up = action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL
+            if (down) {
+                multi = false
+                grab = ""
+                last = null
+            }
+            val layer = engine.layers.getOrNull(current)
+            if (e.pointerCount > 1 && !multi) {
+                multi = true
+                if (last != null && tool == "Mask" && layer?.linear == false) undoStroke()
+                last = null
+            }
+            val p = toImage(e.x, e.y)
+            if (picking) {
+                if (action == MotionEvent.ACTION_UP && !multi) pickColor(e.x, e.y)
+            } else if (tool == "Crop" && p != null) {
+                if (down) grab = grabCrop(e.x, e.y)
+                last?.let { if (!multi) moveCrop(grab, p.x - it.x, p.y - it.y) }
+                last = p
+            } else if (tool == "Mask" && layer != null && p != null && !multi) {
+                if (layer.linear) {
+                    if (down) grab = grabLine(layer, e.x, e.y)
+                    last?.let { moveLine(layer, grab, p, p.x - it.x, p.y - it.y) }
+                } else {
+                    if (down) {
+                        strokes.addLast(layer to layer.shown.copy(Bitmap.Config.ARGB_8888, true))
+                        if (strokes.size > 10) strokes.removeFirst()
+                        last = p
+                    }
+                    last?.let { paint(layer, it, p) }
+                }
+                last = p
+            } else drag.onTouchEvent(e)
+            if (up) last = null
+            true
+        }
+    }
+
+    private fun near(p: PointF, x: Float, y: Float) = hypot(p.x - x, p.y - y) < 90
+
+    private fun grabCrop(x: Float, y: Float): String {
+        val a = toScreen(geo.box.left, geo.box.top)
+        val b = toScreen(geo.box.right, geo.box.bottom)
+        var g = ""
+        if (abs(x - a.x) < 80) g += "l" else if (abs(x - b.x) < 80) g += "r"
+        if (abs(y - a.y) < 80) g += "t" else if (abs(y - b.y) < 80) g += "b"
+        if (g.isEmpty() && x > a.x && x < b.x && y > a.y && y < b.y) g = "move"
+        return g
+    }
+
+    private fun moveCrop(grab: String, dx: Float, dy: Float) {
+        val r = geo.box
+        if (grab == "move") r.offset(dx.coerceIn(-r.left, 1 - r.right), dy.coerceIn(-r.top, 1 - r.bottom))
+        else {
+            if ('l' in grab) r.left = (r.left + dx).coerceIn(0f, r.right - 0.1f)
+            if ('r' in grab) r.right = (r.right + dx).coerceIn(r.left + 0.1f, 1f)
+            if ('t' in grab) r.top = (r.top + dy).coerceIn(0f, r.bottom - 0.1f)
+            if ('b' in grab) r.bottom = (r.bottom + dy).coerceIn(r.top + 0.1f, 1f)
+        }
+        redraw()
+    }
+
+    private fun grabLine(layer: MaskLayer, x: Float, y: Float): String {
+        if (near(toScreen(layer.a.x, layer.a.y), x, y)) return "a"
+        if (near(toScreen(layer.b.x, layer.b.y), x, y)) return "b"
+        return "move"
+    }
+
+    private fun moveLine(layer: MaskLayer, grab: String, p: PointF, dx: Float, dy: Float) {
+        when (grab) {
+            "a" -> layer.a.set(p.x, p.y)
+            "b" -> layer.b.set(p.x, p.y)
+            else -> {
+                layer.a.offset(dx, dy)
+                layer.b.offset(dx, dy)
+            }
+        }
+        paintLinear(layer)
+        engine.maskDirty = true
+        redraw()
     }
 
     private fun pickColor(x: Float, y: Float) {
         picking = false
+        highlight()
         val photo = engine.photo ?: return
         val p = toImage(x, y) ?: return
         if (p.x < 0 || p.x >= 1 || p.y < 0 || p.y >= 1) return
@@ -391,7 +661,7 @@ class MainActivity : Activity() {
         Color.colorToHSV(photo.getPixel((p.x * photo.width).toInt(), (p.y * photo.height).toInt()), hsv)
         val hues = listOf(0, 30, 60, 120, 180, 240, 275, 315)
         color = hues.indices.minByOrNull {
-            val d = kotlin.math.abs(hsv[0] - hues[it])
+            val d = abs(hsv[0] - hues[it])
             minOf(d, 360 - d)
         }!!
         tool = "Mixer"
@@ -418,6 +688,8 @@ class MainActivity : Activity() {
         changed()
     }
 
+    // ---------- Files ----------
+
     private fun pick(request: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
@@ -433,7 +705,7 @@ class MainActivity : Activity() {
         if (request == 2) try {
             lut = Lut.parse(contentResolver.openInputStream(uri)!!.bufferedReader()
                 .use { it.readText() })
-            applyGeo {}
+            rebuild()
         } catch (e: Exception) {
             toast("Not a supported 3D .cube file")
         }
@@ -449,23 +721,16 @@ class MainActivity : Activity() {
                     info.size.width * 4096 / long, info.size.height * 4096 / long)
             }
             if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
-            val k = minOf(1f, 1024f / maxOf(b.width, b.height))
-            val blank = Bitmap.createBitmap(maxOf(1, (b.width * k).toInt()),
-                maxOf(1, (b.height * k).toInt()), Bitmap.Config.ARGB_8888)
             original = b
-            baseMask = blank
             geo = Geometry()
-            engine.mask = blank.copy(Bitmap.Config.ARGB_8888, true)
-            engine.photo = b
-            engine.maskDirty = true
-            engine.reload = true
+            engine.layers = listOf()
+            engine.photo = null
             engine.v = IntArray(47)
-            engine.m = IntArray(5)
-            strokes.clear()
+            current = 0
             undo.clear()
             redo.clear()
-            resetZoom()
-            if (lut != null) applyGeo {} else fill()
+            rebuild()
+            fill()
         } catch (e: Exception) {
             toast("Couldn't open this photo")
         }
@@ -473,6 +738,7 @@ class MainActivity : Activity() {
 
     private fun export() {
         if (engine.photo == null) return toast("Open a photo first")
+        if (tool == "Crop") open("Crop")
         val type = listOf("jpeg", "png", "webp")[format]
         val kind = listOf(Bitmap.CompressFormat.JPEG, Bitmap.CompressFormat.PNG,
             Bitmap.CompressFormat.WEBP)[format]
