@@ -4,24 +4,24 @@ import android.graphics.*
 import kotlin.math.*
 
 class Geometry {
-    var ratio = 0f
     var turns = 0
     var flip = false
     var straight = 0f
     var vertical = 0
     var horizontal = 0
-    var size = 100
-    var x = 0
-    var y = 0
+    // Crop box, 0 to 1
+    var box = RectF(0f, 0f, 1f, 1f)
 
-    // Matrix from the original photo to the result, plus result width and height
-    fun build(width: Int, height: Int): Triple<Matrix, Int, Int> {
+    fun frame(width: Int, height: Int): Pair<Float, Float> =
+        if (turns % 2 == 0) width.toFloat() to height.toFloat()
+        else height.toFloat() to width.toFloat()
+
+    fun build(width: Int, height: Int, full: Boolean): Triple<Matrix, Int, Int> {
         val m = Matrix()
         m.postTranslate(-width / 2f, -height / 2f)
         if (flip) m.postScale(-1f, 1f)
         m.postRotate(turns * 90f)
-        val w = (if (turns % 2 == 0) width else height).toFloat()
-        val h = (if (turns % 2 == 0) height else width).toFloat()
+        val (w, h) = frame(width, height)
         val a = w / 2
         val b = h / 2
         val v = vertical / 100f * 0.2f
@@ -38,18 +38,11 @@ class Geometry {
         val r = Math.toRadians(abs(straight).toDouble())
         val cover = (cos(r) + sin(r) * max(w / h, h / w)).toFloat()
         m.postScale(cover, cover)
-        var cw = w
-        var ch = h
-        if (ratio > 0) {
-            if (w / h > ratio) cw = h * ratio else ch = w / ratio
-        }
-        cw *= size / 100f
-        ch *= size / 100f
-        m.postTranslate(cw / 2 - x / 100f * (w - cw) / 2, ch / 2 - y / 100f * (h - ch) / 2)
-        return Triple(m, max(1, cw.toInt()), max(1, ch.toInt()))
+        val c = if (full) RectF(0f, 0f, 1f, 1f) else box
+        m.postTranslate(w / 2 - c.left * w, h / 2 - c.top * h)
+        return Triple(m, max(1, (c.width() * w).toInt()), max(1, (c.height() * h).toInt()))
     }
 
-    // Finds the tilt of near-level and near-upright edges
     fun tilt(photo: Bitmap): Float {
         val s = 320f / max(photo.width, photo.height)
         val small = Bitmap.createScaledBitmap(photo,
