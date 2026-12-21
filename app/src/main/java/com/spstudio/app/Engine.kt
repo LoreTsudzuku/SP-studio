@@ -1,6 +1,7 @@
 package com.spstudio.app
 
 import android.graphics.Bitmap
+import android.graphics.PointF
 import android.opengl.GLES20.*
 import android.opengl.GLSurfaceView
 import android.opengl.GLUtils
@@ -9,17 +10,23 @@ import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
+class MaskLayer(val linear: Boolean, var full: Bitmap, var shown: Bitmap) {
+    val v = IntArray(5)
+    var amount = 100
+    val a = PointF(0.5f, 0.3f)
+    val b = PointF(0.5f, 0.7f)
+}
+
 class Engine : GLSurfaceView.Renderer {
     val grade = Grade()
     var v = IntArray(47)
-    var m = IntArray(5)
     var photo: Bitmap? = null
-    var mask: Bitmap? = null
+    @Volatile var layers = listOf<MaskLayer>()
     @Volatile var reload = false
     @Volatile var maskDirty = false
+    var selected = -1
     var before = false
     var split = false
-    var overlay = false
     var zoom = 1f
     var panX = 0f
     var panY = 0f
@@ -43,9 +50,9 @@ class Engine : GLSurfaceView.Renderer {
         val status = IntArray(1)
         glGetProgramiv(program, GL_LINK_STATUS, status, 0)
         broken = status[0] == 0
-        val ids = IntArray(3)
-        glGenTextures(3, ids, 0)
-        for (unit in 2 downTo 0) {
+        val ids = IntArray(6)
+        glGenTextures(6, ids, 0)
+        for (unit in 5 downTo 0) {
             glActiveTexture(GL_TEXTURE0 + unit)
             glBindTexture(GL_TEXTURE_2D, ids[unit])
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
@@ -67,23 +74,23 @@ class Engine : GLSurfaceView.Renderer {
             reload = false
             GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0)
         }
-        if (maskDirty) mask?.let {
+        if (maskDirty) {
             maskDirty = false
-            glActiveTexture(GL_TEXTURE1)
-            GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0)
-            glActiveTexture(GL_TEXTURE0)
+            layers.forEachIndexed { i, layer ->
+                glActiveTexture(GL_TEXTURE2 + i)
+                GLUtils.texImage2D(GL_TEXTURE_2D, 0, layer.shown, 0)
+            }
         }
         if (grade.dirty) {
             grade.dirty = false
-            glActiveTexture(GL_TEXTURE2)
+            glActiveTexture(GL_TEXTURE1)
             GLUtils.texImage2D(GL_TEXTURE_2D, 0, grade.table(), 0)
-            glActiveTexture(GL_TEXTURE0)
         }
+        glActiveTexture(GL_TEXTURE0)
     }
 
     private fun draw(width: Int, height: Int, fx: Float, fy: Float, z: Float, x: Float, y: Float, off: Boolean) {
         glViewport(0, 0, width, height)
-        // A red background means the graphics code failed
         glClearColor(if (broken) 0.5f else 0.09f, 0.09f, 0.1f, 1f)
         glClear(GL_COLOR_BUFFER_BIT)
         val p = photo ?: return
@@ -96,15 +103,20 @@ class Engine : GLSurfaceView.Renderer {
         glUniform1fv(loc("u"), 20, FloatArray(20) { v[it] / 100f }, 0)
         glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
         glUniform3f(loc("bal"), v[44] / 100f, v[45] / 100f, v[46] / 100f)
-        glUniform1i(loc("mk"), 1)
-        glUniform1i(loc("lut"), 2)
+        glUniform1i(loc("lut"), 1)
+        for (i in 0..3) glUniform1i(loc("mk$i"), 2 + i)
         for ((i, n) in listOf("lift", "gam", "gain", "offs").withIndex()) {
             val c = grade.color(i)
             glUniform3f(loc(n), c[0], c[1], c[2])
         }
-        glUniform1fv(loc("mv"), 5, FloatArray(5) { m[it] / 100f }, 0)
+        val list = layers
+        glUniform1fv(loc("mv"), 20,
+            FloatArray(20) { (list.getOrNull(it / 5)?.v?.get(it % 5) ?: 0) / 100f }, 0)
+        val amt = FloatArray(4) { (list.getOrNull(it)?.amount ?: 0) / 100f }
+        glUniform4f(loc("amt"), amt[0], amt[1], amt[2], amt[3])
         // fy is negative during export, so overlay and split are not saved
-        glUniform1f(loc("ov"), if (overlay && fy > 0) 1f else 0f)
+        val sel = FloatArray(4) { if (it == selected && it < list.size && fy > 0) 1f else 0f }
+        glUniform4f(loc("sel"), sel[0], sel[1], sel[2], sel[3])
         glUniform1f(loc("split"), if (split && fy > 0) 0.5f else 0f)
         glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, quad)
         glEnableVertexAttribArray(0)
@@ -168,16 +180,14 @@ void main() {
 private const val FS = """
 precision highp float;
 varying vec2 t;
-uniform sampler2D im;
-uniform sampler2D mk;
-uniform sampler2D lut;
+uniform sampler2D im, lut, mk0, mk1, mk2, mk3;
 uniform vec2 size;
 uniform float ef[12];
 uniform vec3 lift, gam, gain, offs;
 uniform float u[20];
-uniform float mv[5];
+uniform float mv[20];
+uniform vec4 amt, sel;
 uniform float off;
-uniform float ov;
 uniform float split;
 uniform vec3 bal;
 uniform vec3 mx[8];
@@ -209,6 +219,16 @@ vec3 blur(float r) {
     sum += texture2D(im, t + d).rgb + texture2D(im, t - d).rgb;
     sum += texture2D(im, t + vec2(d.x, -d.y)).rgb + texture2D(im, t + vec2(-d.x, d.y)).rgb;
     return sum / 10.0;
+}
+vec3 local(vec3 o, float area, float ex, float co, float sa, float te, float hu) {
+    vec3 e = o * pow(2.0, ex * 2.0);
+    e = (e - 0.5) * (1.0 + co * 0.6) + 0.5;
+    e.r += te * 0.12;
+    e.b -= te * 0.12;
+    e = mix(vec3(L(e)), e, 1.0 + sa);
+    vec3 q = hsl(clamp(e, 0.0, 1.0));
+    q.x = mod(q.x + hu * 180.0 + 360.0, 360.0);
+    return mix(o, rgb(q), area);
 }
 void main() {
     vec3 c = texture2D(im, t).rgb;
@@ -274,16 +294,12 @@ void main() {
     n.y = clamp(n.y * (1.0 + shift.y * 2.0 * colored) * (1.0 + lumSat * 2.0), 0.0, 1.0);
     n.z = clamp(n.z + shift.z * 0.5 * colored, 0.0, 1.0);
     o = rgb(n);
-    float area = texture2D(mk, t).a;
-    vec3 e = o * pow(2.0, mv[0] * 2.0);
-    e = (e - 0.5) * (1.0 + mv[1] * 0.6) + 0.5;
-    e.r += mv[3] * 0.12;
-    e.b -= mv[3] * 0.12;
-    e = mix(vec3(L(e)), e, 1.0 + mv[2]);
-    vec3 q = hsl(clamp(e, 0.0, 1.0));
-    q.x = mod(q.x + mv[4] * 180.0 + 360.0, 360.0);
-    o = mix(o, rgb(q), area);
-    // ef values are divided by 100, so hue 0-360 arrives as 0-3.6
+    vec4 area = vec4(texture2D(mk0, t).a, texture2D(mk1, t).a,
+        texture2D(mk2, t).a, texture2D(mk3, t).a);
+    o = local(o, area.x * amt.x, mv[0], mv[1], mv[2], mv[3], mv[4]);
+    o = local(o, area.y * amt.y, mv[5], mv[6], mv[7], mv[8], mv[9]);
+    o = local(o, area.z * amt.z, mv[10], mv[11], mv[12], mv[13], mv[14]);
+    o = local(o, area.w * amt.w, mv[15], mv[16], mv[17], mv[18], mv[19]);
     float lum = L(o);
     o += (rgb(vec3(ef[8] * 100.0, 1.0, 0.5)) - 0.5) * ef[9] * 0.4 * (1.0 - smoothstep(0.0, 0.6, lum));
     o += (rgb(vec3(ef[10] * 100.0, 1.0, 0.5)) - 0.5) * ef[11] * 0.4 * smoothstep(0.4, 1.0, lum);
@@ -292,7 +308,7 @@ void main() {
     o *= 1.0 - ef[6] * smoothstep(0.25, 0.75, distance(t, vec2(0.5)));
     float noise = fract(sin(dot(floor(t * size / 2.0), vec2(12.9898, 78.233))) * 43758.5453);
     o += (noise - 0.5) * ef[7] * 0.25;
-    o = mix(o, vec3(1.0, 0.1, 0.3), area * ov * 0.5);
+    o = mix(o, vec3(1.0, 0.1, 0.3), dot(area, sel) * 0.5);
     gl_FragColor = vec4(o, 1.0);
 }
 """
