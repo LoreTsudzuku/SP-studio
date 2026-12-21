@@ -1,0 +1,188 @@
+package com.spstudio.app
+
+import android.graphics.Bitmap
+import android.opengl.GLES20.*
+import android.opengl.GLSurfaceView
+import android.opengl.GLUtils
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+class Engine : GLSurfaceView.Renderer {
+    var v = IntArray(44)
+    var photo: Bitmap? = null
+    @Volatile var reload = false
+    var before = false
+    var zoom = 1f
+    var panX = 0f
+    var panY = 0f
+    private var program = 0
+    private var w = 1
+    private var h = 1
+    private val quad = ByteBuffer.allocateDirect(32).order(ByteOrder.nativeOrder()).asFloatBuffer()
+        .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        program = glCreateProgram()
+        for ((type, code) in listOf(GL_VERTEX_SHADER to VS, GL_FRAGMENT_SHADER to FS)) {
+            val s = glCreateShader(type)
+            glShaderSource(s, code)
+            glCompileShader(s)
+            glAttachShader(program, s)
+        }
+        glBindAttribLocation(program, 0, "a")
+        glLinkProgram(program)
+        val id = IntArray(1)
+        glGenTextures(1, id, 0)
+        glBindTexture(GL_TEXTURE_2D, id[0])
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        reload = true
+    }
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        w = width
+        h = height
+    }
+
+    private fun upload() {
+        if (reload) photo?.let { GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0); reload = false }
+    }
+
+    private fun draw(width: Int, height: Int, fx: Float, fy: Float, z: Float, x: Float, y: Float, off: Boolean) {
+        glViewport(0, 0, width, height)
+        glClearColor(0.09f, 0.09f, 0.1f, 1f)
+        glClear(GL_COLOR_BUFFER_BIT)
+        if (photo == null) return
+        glUseProgram(program)
+        fun loc(n: String) = glGetUniformLocation(program, n)
+        glUniform4f(loc("view"), fx * z, fy * z, x, y)
+        glUniform1f(loc("off"), if (off) 1f else 0f)
+        glUniform1fv(loc("u"), 20, FloatArray(20) { v[it] / 100f }, 0)
+        glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
+        glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, quad)
+        glEnableVertexAttribArray(0)
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        upload()
+        val p = photo
+        var fx = 1f
+        var fy = 1f
+        if (p != null) {
+            val s = minOf(w.toFloat() / p.width, h.toFloat() / p.height)
+            fx = p.width * s / w
+            fy = p.height * s / h
+        }
+        draw(w, h, fx, fy, zoom, panX, panY, before)
+    }
+
+    // Call on the GL thread
+    fun render(): Bitmap? {
+        upload()
+        val p = photo ?: return null
+        val tex = IntArray(1)
+        val fbo = IntArray(1)
+        val old = IntArray(1)
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, old, 0)
+        glGenTextures(1, tex, 0)
+        glBindTexture(GL_TEXTURE_2D, tex[0])
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, p.width, p.height, 0, GL_RGBA, GL_UNSIGNED_BYTE, null)
+        glGenFramebuffers(1, fbo, 0)
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[0])
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0)
+        glBindTexture(GL_TEXTURE_2D, old[0])
+        var out: Bitmap? = null
+        if (glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+            draw(p.width, p.height, 1f, -1f, 1f, 0f, 0f, false)
+            val px = ByteBuffer.allocateDirect(p.width * p.height * 4)
+            glReadPixels(0, 0, p.width, p.height, GL_RGBA, GL_UNSIGNED_BYTE, px)
+            out = Bitmap.createBitmap(p.width, p.height, Bitmap.Config.ARGB_8888)
+            out.copyPixelsFromBuffer(px)
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, 0)
+        glDeleteFramebuffers(1, fbo, 0)
+        glDeleteTextures(1, tex, 0)
+        return out
+    }
+}
+
+private const val VS = """
+attribute vec2 a;
+uniform vec4 view;
+varying vec2 t;
+void main() {
+    gl_Position = vec4(a * view.xy + view.zw, 0.0, 1.0);
+    t = vec2(a.x + 1.0, 1.0 - a.y) * 0.5;
+}
+"""
+
+private const val FS = """
+precision highp float;
+varying vec2 t;
+uniform sampler2D im;
+uniform float u[20];
+uniform float off;
+uniform vec3 mx[8];
+float L(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
+vec3 hsl(vec3 c) {
+    float M = max(c.r, max(c.g, c.b)), m = min(c.r, min(c.g, c.b));
+    float d = M - m, l = (M + m) * 0.5, h = 0.0, s = 0.0;
+    if (d > 0.0001) {
+        s = d / max(1.0 - abs(2.0 * l - 1.0), 0.0001);
+        if (M == c.r) h = mod((c.g - c.b) / d, 6.0);
+        else if (M == c.g) h = (c.b - c.r) / d + 2.0;
+        else h = (c.r - c.g) / d + 4.0;
+    }
+    return vec3(h * 60.0, s, l);
+}
+vec3 rgb(vec3 h) {
+    vec3 k = clamp(abs(mod(h.x / 60.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
+    return h.z + h.y * (k - 0.5) * (1.0 - abs(2.0 * h.z - 1.0));
+}
+void main() {
+    vec3 c = texture2D(im, t).rgb;
+    if (off > 0.5) { gl_FragColor = vec4(c, 1.0); return; }
+    c *= pow(2.0, u[0] * 2.0);
+    c += u[1] * 0.25;
+    float pivot = 0.5 + u[3] * 0.3;
+    c = (c - pivot) * (1.0 + u[2] * 0.6) + pivot;
+    float low = u[9] * 0.2, high = 1.0 - u[10] * 0.2;
+    c = (c - low) / (high - low);
+    float l = clamp(L(c), 0.0, 1.0);
+    c += u[4] * 0.3 * smoothstep(0.4, 1.0, l) + u[5] * 0.3 * (1.0 - smoothstep(0.0, 0.6, l));
+    c += u[6] * 0.25 * l * l * l + u[7] * 0.25 * pow(1.0 - l, 3.0) + u[8] * l * (1.0 - l);
+    c -= u[12] * 0.3 * smoothstep(0.6, 1.2, L(c));
+    c += u[13] * 0.3 * (1.0 - smoothstep(0.0, 0.35, L(c)));
+    c = mix(vec3(0.5), c, 1.0 - u[11] * 0.4);
+    c.r += u[14] * 0.12;
+    c.b -= u[14] * 0.12;
+    c.g -= u[15] * 0.1;
+    c = clamp(c, 0.0, 1.0);
+    float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
+    float amount = 1.0 + u[16] + u[17] * (1.0 - sat) + u[18] * 0.5 * sat;
+    c = clamp(mix(vec3(L(c)), c, max(amount, 0.0)), 0.0, 1.0);
+    vec3 h = hsl(c), d = vec3(0.0);
+    float hs[9];
+    hs[0] = 0.0; hs[1] = 30.0; hs[2] = 60.0; hs[3] = 120.0; hs[4] = 180.0;
+    hs[5] = 240.0; hs[6] = 275.0; hs[7] = 315.0; hs[8] = 360.0;
+    for (int i = 0; i < 8; i++) {
+        float a = hs[i], z = hs[i + 1];
+        if (h.x >= a && h.x < z) {
+            float f = (h.x - a) / (z - a);
+            for (int j = 0; j < 8; j++) {
+                if (j == i) d += mx[j] * (1.0 - f);
+                if (j == i + 1 || (i == 7 && j == 0)) d += mx[j] * f;
+            }
+        }
+    }
+    float k = smoothstep(0.0, 0.25, h.y);
+    h.x = mod(h.x + d.x * 30.0 * k + u[19] * 180.0 + 360.0, 360.0);
+    h.y = clamp(h.y * (1.0 + d.y * k), 0.0, 1.0);
+    h.z = clamp(h.z + d.z * 0.25 * k, 0.0, 1.0);
+    gl_FragColor = vec4(rgb(h), 1.0);
+}
+"""
