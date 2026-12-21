@@ -81,10 +81,12 @@ class Engine : GLSurfaceView.Renderer {
         glViewport(0, 0, width, height)
         glClearColor(0.09f, 0.09f, 0.1f, 1f)
         glClear(GL_COLOR_BUFFER_BIT)
-        if (photo == null) return
+        val p = photo ?: return
         glUseProgram(program)
         fun loc(n: String) = glGetUniformLocation(program, n)
         glUniform4f(loc("view"), fx * z, fy * z, x, y)
+        glUniform2f(loc("size"), p.width.toFloat(), p.height.toFloat())
+        glUniform1fv(loc("ef"), 12, FloatArray(12) { grade.fx[it] / 100f }, 0)
         glUniform1f(loc("off"), if (off) 1f else 0f)
         glUniform1fv(loc("u"), 20, FloatArray(20) { v[it] / 100f }, 0)
         glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
@@ -163,6 +165,8 @@ varying vec2 t;
 uniform sampler2D im;
 uniform sampler2D mk;
 uniform sampler2D lut;
+uniform vec2 size;
+uniform float ef[12];
 uniform vec3 lift, gam, gain, offs;
 uniform float u[20];
 uniform float mv[5];
@@ -190,9 +194,30 @@ vec3 rgb(vec3 h) {
 vec4 look(float x, float row) {
     return texture2D(lut, vec2(x * 255.0 / 256.0 + 0.5 / 256.0, (row + 0.5) / 3.0));
 }
+vec3 blur(float r) {
+    vec2 s = r / size;
+    vec2 d = s * 0.7;
+    vec3 sum = texture2D(im, t).rgb * 2.0;
+    sum += texture2D(im, t + vec2(s.x, 0.0)).rgb + texture2D(im, t - vec2(s.x, 0.0)).rgb;
+    sum += texture2D(im, t + vec2(0.0, s.y)).rgb + texture2D(im, t - vec2(0.0, s.y)).rgb;
+    sum += texture2D(im, t + d).rgb + texture2D(im, t - d).rgb;
+    sum += texture2D(im, t + vec2(d.x, -d.y)).rgb + texture2D(im, t + vec2(-d.x, d.y)).rgb;
+    return sum / 10.0;
+}
 void main() {
     vec3 c = texture2D(im, t).rgb;
     if (off > 0.5 || t.x < split) { gl_FragColor = vec4(c, 1.0); return; }
+    float long = max(size.x, size.y);
+    vec3 near = blur(1.5);
+    float flatness = 1.0 - smoothstep(0.02, 0.15, abs(L(c) - L(near)));
+    c = mix(c, near, ef[3] * flatness);
+    c += (L(c) - L(near)) * ef[0] * 2.0;
+    float mid = 1.0 - abs(2.0 * L(c) - 1.0);
+    c += (L(c) - L(blur(long * 0.004))) * ef[1] * mid;
+    c += (L(c) - L(blur(long * 0.02))) * ef[2];
+    float haze = ef[4] * 0.15;
+    c = (c - haze) / (1.0 - haze);
+    c = mix(vec3(L(c)), c, 1.0 + ef[4] * 0.2);
     c *= pow(2.0, u[0] * 2.0);
     c += u[1] * 0.25;
     float pivot = 0.5 + u[3] * 0.3;
@@ -252,6 +277,15 @@ void main() {
     vec3 q = hsl(clamp(e, 0.0, 1.0));
     q.x = mod(q.x + mv[4] * 180.0 + 360.0, 360.0);
     o = mix(o, rgb(q), area);
+    // ef values are divided by 100, so hue 0-360 arrives as 0-3.6
+    float lum = L(o);
+    o += (rgb(vec3(ef[8] * 100.0, 1.0, 0.5)) - 0.5) * ef[9] * 0.4 * (1.0 - smoothstep(0.0, 0.6, lum));
+    o += (rgb(vec3(ef[10] * 100.0, 1.0, 0.5)) - 0.5) * ef[11] * 0.4 * smoothstep(0.4, 1.0, lum);
+    vec3 glow = max(blur(long * 0.01) - 0.6, 0.0) + max(blur(long * 0.025) - 0.6, 0.0);
+    o = 1.0 - (1.0 - clamp(o, 0.0, 1.0)) * (1.0 - clamp(glow * ef[5] * 1.5, 0.0, 1.0));
+    o *= 1.0 - ef[6] * smoothstep(0.25, 0.75, distance(t, vec2(0.5)));
+    float noise = fract(sin(dot(floor(t * size / 2.0), vec2(12.9898, 78.233))) * 43758.5453);
+    o += (noise - 0.5) * ef[7] * 0.25;
     o = mix(o, vec3(1.0, 0.1, 0.3), area * ov * 0.5);
     gl_FragColor = vec4(o, 1.0);
 }
