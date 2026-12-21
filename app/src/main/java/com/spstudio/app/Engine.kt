@@ -10,6 +10,7 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 class Engine : GLSurfaceView.Renderer {
+    val grade = Grade()
     var v = IntArray(47)
     var m = IntArray(5)
     var photo: Bitmap? = null
@@ -38,9 +39,9 @@ class Engine : GLSurfaceView.Renderer {
         }
         glBindAttribLocation(program, 0, "a")
         glLinkProgram(program)
-        val ids = IntArray(2)
-        glGenTextures(2, ids, 0)
-        for (unit in 1 downTo 0) {
+        val ids = IntArray(3)
+        glGenTextures(3, ids, 0)
+        for (unit in 2 downTo 0) {
             glActiveTexture(GL_TEXTURE0 + unit)
             glBindTexture(GL_TEXTURE_2D, ids[unit])
             glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
@@ -49,6 +50,7 @@ class Engine : GLSurfaceView.Renderer {
         }
         reload = true
         maskDirty = true
+        grade.dirty = true
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -67,6 +69,12 @@ class Engine : GLSurfaceView.Renderer {
             GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0)
             glActiveTexture(GL_TEXTURE0)
         }
+        if (grade.dirty) {
+            grade.dirty = false
+            glActiveTexture(GL_TEXTURE2)
+            GLUtils.texImage2D(GL_TEXTURE_2D, 0, grade.table(), 0)
+            glActiveTexture(GL_TEXTURE0)
+        }
     }
 
     private fun draw(width: Int, height: Int, fx: Float, fy: Float, z: Float, x: Float, y: Float, off: Boolean) {
@@ -82,6 +90,11 @@ class Engine : GLSurfaceView.Renderer {
         glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
         glUniform3f(loc("bal"), v[44] / 100f, v[45] / 100f, v[46] / 100f)
         glUniform1i(loc("mk"), 1)
+        glUniform1i(loc("lut"), 2)
+        for ((i, n) in listOf("lift", "gam", "gain", "offs").withIndex()) {
+            val c = grade.color(i)
+            glUniform3f(loc(n), c[0], c[1], c[2])
+        }
         glUniform1fv(loc("mv"), 5, FloatArray(5) { m[it] / 100f }, 0)
         // fy is negative during export, so overlay and split are not saved
         glUniform1f(loc("ov"), if (overlay && fy > 0) 1f else 0f)
@@ -149,6 +162,8 @@ precision highp float;
 varying vec2 t;
 uniform sampler2D im;
 uniform sampler2D mk;
+uniform sampler2D lut;
+uniform vec3 lift, gam, gain, offs;
 uniform float u[20];
 uniform float mv[5];
 uniform float off;
@@ -171,6 +186,9 @@ vec3 hsl(vec3 c) {
 vec3 rgb(vec3 h) {
     vec3 k = clamp(abs(mod(h.x / 60.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
     return h.z + h.y * (k - 0.5) * (1.0 - abs(2.0 * h.z - 1.0));
+}
+vec4 look(float x, float row) {
+    return texture2D(lut, vec2(x * 255.0 / 256.0 + 0.5 / 256.0, (row + 0.5) / 3.0));
 }
 void main() {
     vec3 c = texture2D(im, t).rgb;
@@ -214,6 +232,17 @@ void main() {
     h.y = clamp(h.y * (1.0 + d.y * k), 0.0, 1.0);
     h.z = clamp(h.z + d.z * 0.25 * k, 0.0, 1.0);
     vec3 o = rgb(h);
+    o = o * (1.0 + gain * 0.5) + lift * 0.25 * (1.0 - o) + offs * 0.2;
+    o = pow(clamp(o, 0.0, 1.0), 1.0 / max(1.0 + gam * 0.5, vec3(0.2)));
+    o = vec3(look(o.r, 0.0).r, look(o.g, 0.0).g, look(o.b, 0.0).b);
+    vec3 n = hsl(o);
+    float colored = smoothstep(0.0, 0.25, n.y);
+    vec3 shift = (look(n.x / 360.0, 1.0).rgb * 255.0 - 128.0) / 127.0;
+    float lumSat = (look(n.z, 2.0).r * 255.0 - 128.0) / 127.0;
+    n.x = mod(n.x + shift.x * 90.0 * colored + 360.0, 360.0);
+    n.y = clamp(n.y * (1.0 + shift.y * 2.0 * colored) * (1.0 + lumSat * 2.0), 0.0, 1.0);
+    n.z = clamp(n.z + shift.z * 0.5 * colored, 0.0, 1.0);
+    o = rgb(n);
     float area = texture2D(mk, t).a;
     vec3 e = o * pow(2.0, mv[0] * 2.0);
     e = (e - 0.5) * (1.0 + mv[1] * 0.6) + 0.5;
