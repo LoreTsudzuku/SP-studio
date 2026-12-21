@@ -19,6 +19,10 @@ class MainActivity : Activity() {
     private var original: Bitmap? = null
     private var baseMask: Bitmap? = null
     private var geo = Geometry()
+    private var lut: Lut? = null
+    private var lutAmount = 100
+    private var format = 0
+    private var quality = 100
     private var tool = ""
     private var color = 0
     private var erase = false
@@ -39,7 +43,7 @@ class MainActivity : Activity() {
             view.requestRender()
             true
         }
-        root.addView(row(button("Open") { pick() }, before, button("Export") { export() }))
+        root.addView(row(button("Open") { pick(1) }, before, button("Export") { export() }))
         root.addView(row(
             button("Undo") { step(undo, redo) },
             button("Redo") { step(redo, undo) },
@@ -53,14 +57,14 @@ class MainActivity : Activity() {
         root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val tools = LinearLayout(this)
-        for (name in listOf("Crop", "Light", "Color", "Mixer", "Grade", "Mask", "Pick")) {
+        for (name in listOf("Crop", "Light", "Color", "Mixer", "Grade", "Mask", "Pick", "Files")) {
             val b = button(name) {
                 if (name == "Pick") {
                     picking = true
                     toast("Tap a color in the photo")
                 } else open(name)
             }
-            b.textSize = 12f
+            b.textSize = 11f
             b.setPadding(0, 0, 0, 0)
             tools.addView(b, LinearLayout.LayoutParams(0, -2, 1f))
         }
@@ -121,6 +125,7 @@ class MainActivity : Activity() {
         view.requestRender()
         if (tool == "Crop") cropPanel()
         if (tool == "Mask") maskPanel()
+        if (tool == "Files") filesPanel()
         if (tool == "Light") listOf("Exposure", "Brightness", "Contrast", "Pivot", "Highlights",
             "Shadows", "Whites", "Blacks", "Midtones", "Black point", "White point",
             "Tone compression", "Highlight recovery", "Shadow recovery")
@@ -144,6 +149,20 @@ class MainActivity : Activity() {
             listOf("Hue", "Saturation", "Luminance")
                 .forEachIndexed { k, n -> slider("${names[color]} $n", 20 + color * 3 + k) }
         }
+    }
+
+    private fun filesPanel() {
+        panel.addView(row(
+            button("Import .cube LUT") { pick(2) },
+            button("Remove LUT") { lut = null; applyGeo {} }))
+        var pending = lutAmount
+        rangeSlider("LUT intensity", 0, 100, lutAmount, { pending = it }) {
+            applyGeo { lutAmount = pending }
+        }
+        panel.addView(row(*listOf("JPEG", "PNG", "WebP").mapIndexed { i, n ->
+            button(if (format == i) "● $n" else n) { format = i; fill() }
+        }.toTypedArray()))
+        rangeSlider("Quality (JPEG and WebP)", 50, 100, quality, { quality = it })
     }
 
     private fun cropPanel() {
@@ -209,7 +228,8 @@ class MainActivity : Activity() {
         val (m, w, h) = geo.build(src.width, src.height)
         engine.mask = render(base, maskMatrix(m, k),
             maxOf(1, (w * k).toInt()), maxOf(1, (h * k).toInt()))
-        engine.photo = render(src, m, w, h)
+        val shaped = render(src, m, w, h)
+        engine.photo = lut?.apply(shaped, lutAmount / 100f) ?: shaped
         engine.maskDirty = true
         engine.reload = true
         strokes.clear()
@@ -218,25 +238,7 @@ class MainActivity : Activity() {
     }
 
     private fun slider(name: String, index: Int) {
-        val label = TextView(this)
-        label.setTextColor(Color.WHITE)
-        label.text = "$name  ${engine.v[index]}"
-        val bar = SeekBar(this)
-        bar.max = 200
-        bar.progress = engine.v[index] + 100
-        bar.setPadding(32, 16, 32, 32)
-        bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
-                if (!user) return
-                engine.v[index] = p - 100
-                label.text = "$name  ${p - 100}"
-                view.requestRender()
-            }
-            override fun onStartTrackingTouch(s: SeekBar) = remember()
-            override fun onStopTrackingTouch(s: SeekBar) {}
-        })
-        panel.addView(label)
-        panel.addView(bar)
+        rangeSlider(name, -100, 100, engine.v[index], { engine.v[index] = it }, begin = { remember() })
     }
 
     private fun maskPanel() {
@@ -250,8 +252,8 @@ class MainActivity : Activity() {
             .forEachIndexed { i, n -> rangeSlider("Mask $n", -100, 100, engine.m[i], { engine.m[i] = it }) }
     }
 
-    private fun rangeSlider(name: String, low: Int, high: Int, start: Int,
-                            set: (Int) -> Unit, done: () -> Unit = {}) {
+    private fun rangeSlider(name: String, low: Int, high: Int, start: Int, set: (Int) -> Unit,
+                            begin: () -> Unit = {}, done: () -> Unit = {}) {
         val label = TextView(this)
         label.setTextColor(Color.WHITE)
         label.text = "$name  $start"
@@ -262,15 +264,21 @@ class MainActivity : Activity() {
         bar.setPadding(32, 16, 32, 32)
         bar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
+                if (!user) return
                 set(p)
                 label.text = "$name  $p"
                 view.requestRender()
             }
-            override fun onStartTrackingTouch(s: SeekBar) {}
+            override fun onStartTrackingTouch(s: SeekBar) = begin()
             override fun onStopTrackingTouch(s: SeekBar) = done()
         })
         panel.addView(label)
         panel.addView(bar)
+    }
+
+    private fun rangeSlider(name: String, low: Int, high: Int, start: Int,
+                            set: (Int) -> Unit, done: () -> Unit) {
+        rangeSlider(name, low, high, start, set, {}, done)
     }
 
     private fun resetZoom() {
@@ -406,4 +414,85 @@ class MainActivity : Activity() {
         val n = 64 * 64 * 255f
         remember()
         engine.v[14] = ((b - r) / n / 0.24f * 100).toInt().coerceIn(-100, 100)
-        engine.v[15]
+        engine.v[15] = ((g - (r + b) / 2) / n / 0.1f * 100).toInt().coerceIn(-100, 100)
+        changed()
+    }
+
+    private fun pick(request: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
+        intent.addCategory(Intent.CATEGORY_OPENABLE)
+        intent.type = if (request == 1) "image/*" else "*/*"
+        startActivityForResult(intent, request)
+    }
+
+    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
+        super.onActivityResult(request, result, data)
+        val uri = data?.data ?: return
+        if (result != RESULT_OK) return
+        if (request == 1) load(uri)
+        if (request == 2) try {
+            lut = Lut.parse(contentResolver.openInputStream(uri)!!.bufferedReader()
+                .use { it.readText() })
+            applyGeo {}
+        } catch (e: Exception) {
+            toast("Not a supported 3D .cube file")
+        }
+    }
+
+    private fun load(uri: Uri) {
+        try {
+            var b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
+                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                d.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
+                val long = maxOf(info.size.width, info.size.height)
+                if (long > 4096) d.setTargetSize(
+                    info.size.width * 4096 / long, info.size.height * 4096 / long)
+            }
+            if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
+            val k = minOf(1f, 1024f / maxOf(b.width, b.height))
+            val blank = Bitmap.createBitmap(maxOf(1, (b.width * k).toInt()),
+                maxOf(1, (b.height * k).toInt()), Bitmap.Config.ARGB_8888)
+            original = b
+            baseMask = blank
+            geo = Geometry()
+            engine.mask = blank.copy(Bitmap.Config.ARGB_8888, true)
+            engine.photo = b
+            engine.maskDirty = true
+            engine.reload = true
+            engine.v = IntArray(47)
+            engine.m = IntArray(5)
+            strokes.clear()
+            undo.clear()
+            redo.clear()
+            resetZoom()
+            if (lut != null) applyGeo {} else fill()
+        } catch (e: Exception) {
+            toast("Couldn't open this photo")
+        }
+    }
+
+    private fun export() {
+        if (engine.photo == null) return toast("Open a photo first")
+        val type = listOf("jpeg", "png", "webp")[format]
+        val kind = listOf(Bitmap.CompressFormat.JPEG, Bitmap.CompressFormat.PNG,
+            Bitmap.CompressFormat.WEBP)[format]
+        view.queueEvent {
+            val message = try {
+                val out = engine.render()!!
+                val info = ContentValues()
+                info.put(MediaStore.Images.Media.DISPLAY_NAME,
+                    "SP_${System.currentTimeMillis()}.${if (format == 0) "jpg" else type}")
+                info.put(MediaStore.Images.Media.MIME_TYPE, "image/$type")
+                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, info)!!
+                contentResolver.openOutputStream(uri)!!.use { out.compress(kind, quality, it) }
+                "Saved to gallery"
+            } catch (e: Throwable) {
+                "Export failed"
+            }
+            runOnUiThread { toast(message) }
+        }
+        view.requestRender()
+    }
+
+    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
+}
