@@ -10,10 +10,15 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
 class Engine : GLSurfaceView.Renderer {
-    var v = IntArray(44)
+    var v = IntArray(47)
+    var m = IntArray(5)
     var photo: Bitmap? = null
+    var mask: Bitmap? = null
     @Volatile var reload = false
+    @Volatile var maskDirty = false
     var before = false
+    var split = false
+    var overlay = false
     var zoom = 1f
     var panX = 0f
     var panY = 0f
@@ -33,13 +38,17 @@ class Engine : GLSurfaceView.Renderer {
         }
         glBindAttribLocation(program, 0, "a")
         glLinkProgram(program)
-        val id = IntArray(1)
-        glGenTextures(1, id, 0)
-        glBindTexture(GL_TEXTURE_2D, id[0])
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        val ids = IntArray(2)
+        glGenTextures(2, ids, 0)
+        for (unit in 1 downTo 0) {
+            glActiveTexture(GL_TEXTURE0 + unit)
+            glBindTexture(GL_TEXTURE_2D, ids[unit])
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
+        }
         reload = true
+        maskDirty = true
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -48,7 +57,16 @@ class Engine : GLSurfaceView.Renderer {
     }
 
     private fun upload() {
-        if (reload) photo?.let { GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0); reload = false }
+        if (reload) photo?.let {
+            reload = false
+            GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0)
+        }
+        if (maskDirty) mask?.let {
+            maskDirty = false
+            glActiveTexture(GL_TEXTURE1)
+            GLUtils.texImage2D(GL_TEXTURE_2D, 0, it, 0)
+            glActiveTexture(GL_TEXTURE0)
+        }
     }
 
     private fun draw(width: Int, height: Int, fx: Float, fy: Float, z: Float, x: Float, y: Float, off: Boolean) {
@@ -62,6 +80,12 @@ class Engine : GLSurfaceView.Renderer {
         glUniform1f(loc("off"), if (off) 1f else 0f)
         glUniform1fv(loc("u"), 20, FloatArray(20) { v[it] / 100f }, 0)
         glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
+        glUniform3f(loc("bal"), v[44] / 100f, v[45] / 100f, v[46] / 100f)
+        glUniform1i(loc("mk"), 1)
+        glUniform1fv(loc("mv"), 5, FloatArray(5) { m[it] / 100f }, 0)
+        // fy is negative during export, so overlay and split are not saved
+        glUniform1f(loc("ov"), if (overlay && fy > 0) 1f else 0f)
+        glUniform1f(loc("split"), if (split && fy > 0) 0.5f else 0f)
         glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, quad)
         glEnableVertexAttribArray(0)
         glDrawArrays(GL_TRIANGLE_STRIP, 0, 4)
@@ -124,8 +148,13 @@ private const val FS = """
 precision highp float;
 varying vec2 t;
 uniform sampler2D im;
+uniform sampler2D mk;
 uniform float u[20];
+uniform float mv[5];
 uniform float off;
+uniform float ov;
+uniform float split;
+uniform vec3 bal;
 uniform vec3 mx[8];
 float L(vec3 c) { return dot(c, vec3(0.2126, 0.7152, 0.0722)); }
 vec3 hsl(vec3 c) {
@@ -145,7 +174,7 @@ vec3 rgb(vec3 h) {
 }
 void main() {
     vec3 c = texture2D(im, t).rgb;
-    if (off > 0.5) { gl_FragColor = vec4(c, 1.0); return; }
+    if (off > 0.5 || t.x < split) { gl_FragColor = vec4(c, 1.0); return; }
     c *= pow(2.0, u[0] * 2.0);
     c += u[1] * 0.25;
     float pivot = 0.5 + u[3] * 0.3;
@@ -161,6 +190,7 @@ void main() {
     c.r += u[14] * 0.12;
     c.b -= u[14] * 0.12;
     c.g -= u[15] * 0.1;
+    c += bal * 0.15;
     c = clamp(c, 0.0, 1.0);
     float sat = max(c.r, max(c.g, c.b)) - min(c.r, min(c.g, c.b));
     float amount = 1.0 + u[16] + u[17] * (1.0 - sat) + u[18] * 0.5 * sat;
@@ -183,6 +213,17 @@ void main() {
     h.x = mod(h.x + d.x * 30.0 * k + u[19] * 180.0 + 360.0, 360.0);
     h.y = clamp(h.y * (1.0 + d.y * k), 0.0, 1.0);
     h.z = clamp(h.z + d.z * 0.25 * k, 0.0, 1.0);
-    gl_FragColor = vec4(rgb(h), 1.0);
+    vec3 o = rgb(h);
+    float area = texture2D(mk, t).a;
+    vec3 e = o * pow(2.0, mv[0] * 2.0);
+    e = (e - 0.5) * (1.0 + mv[1] * 0.6) + 0.5;
+    e.r += mv[3] * 0.12;
+    e.b -= mv[3] * 0.12;
+    e = mix(vec3(L(e)), e, 1.0 + mv[2]);
+    vec3 q = hsl(clamp(e, 0.0, 1.0));
+    q.x = mod(q.x + mv[4] * 180.0 + 360.0, 360.0);
+    o = mix(o, rgb(q), area);
+    o = mix(o, vec3(1.0, 0.1, 0.3), area * ov * 0.5);
+    gl_FragColor = vec4(o, 1.0);
 }
 """
