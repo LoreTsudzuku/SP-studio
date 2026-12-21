@@ -53,7 +53,7 @@ class MainActivity : Activity() {
         root.addView(view, LinearLayout.LayoutParams(-1, 0, 1f))
 
         val tools = LinearLayout(this)
-        for (name in listOf("Crop", "Light", "Color", "Mixer", "Mask", "Pick")) {
+        for (name in listOf("Crop", "Light", "Color", "Mixer", "Grade", "Mask", "Pick")) {
             val b = button(name) {
                 if (name == "Pick") {
                     picking = true
@@ -116,6 +116,7 @@ class MainActivity : Activity() {
 
     private fun fill() {
         panel.removeAllViews()
+        if (tool == "Grade") gradePanel(this, panel, engine) { view.requestRender() }
         engine.overlay = tool == "Mask" && showOverlay
         view.requestRender()
         if (tool == "Crop") cropPanel()
@@ -405,74 +406,4 @@ class MainActivity : Activity() {
         val n = 64 * 64 * 255f
         remember()
         engine.v[14] = ((b - r) / n / 0.24f * 100).toInt().coerceIn(-100, 100)
-        engine.v[15] = ((g - (r + b) / 2) / n / 0.1f * 100).toInt().coerceIn(-100, 100)
-        changed()
-    }
-
-    private fun pick() {
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
-        intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.type = "image/*"
-        startActivityForResult(intent, 1)
-    }
-
-    override fun onActivityResult(request: Int, result: Int, data: Intent?) {
-        super.onActivityResult(request, result, data)
-        val uri = data?.data ?: return
-        if (request == 1 && result == RESULT_OK) load(uri)
-    }
-
-    private fun load(uri: Uri) {
-        try {
-            var b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
-                d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
-                val long = maxOf(info.size.width, info.size.height)
-                if (long > 4096) d.setTargetSize(
-                    info.size.width * 4096 / long, info.size.height * 4096 / long)
-            }
-            if (b.config != Bitmap.Config.ARGB_8888) b = b.copy(Bitmap.Config.ARGB_8888, false)
-            val k = minOf(1f, 1024f / maxOf(b.width, b.height))
-            val blank = Bitmap.createBitmap(maxOf(1, (b.width * k).toInt()),
-                maxOf(1, (b.height * k).toInt()), Bitmap.Config.ARGB_8888)
-            original = b
-            baseMask = blank
-            geo = Geometry()
-            engine.mask = blank.copy(Bitmap.Config.ARGB_8888, true)
-            engine.photo = b
-            engine.maskDirty = true
-            engine.reload = true
-            engine.v = IntArray(47)
-            engine.m = IntArray(5)
-            strokes.clear()
-            undo.clear()
-            redo.clear()
-            resetZoom()
-            fill()
-        } catch (e: Exception) {
-            toast("Couldn't open this photo")
-        }
-    }
-
-    private fun export() {
-        if (engine.photo == null) return toast("Open a photo first")
-        view.queueEvent {
-            val message = try {
-                val out = engine.render()!!
-                val info = ContentValues()
-                info.put(MediaStore.Images.Media.DISPLAY_NAME, "SP_${System.currentTimeMillis()}.jpg")
-                info.put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                val uri = contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, info)!!
-                contentResolver.openOutputStream(uri)!!.use {
-                    out.compress(Bitmap.CompressFormat.JPEG, 100, it)
-                }
-                "Saved to gallery"
-            } catch (e: Throwable) {
-                "Export failed"
-            }
-            runOnUiThread { toast(message) }
-        }
-        view.requestRender()
-    }
-
-    private fun toast(text: String) = Toast.makeText(this, text, Toast.LENGTH_SHORT).show()
-}
+        engine.v[15]
