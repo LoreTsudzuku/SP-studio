@@ -1,5 +1,6 @@
 package com.spstudio.app
 
+import android.app.AlertDialog
 import android.content.Context
 import android.graphics.*
 import android.opengl.GLSurfaceView
@@ -7,6 +8,8 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.*
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.*
 
 class Grade {
@@ -58,6 +61,35 @@ class Grade {
     }
 }
 
+private var clip: String? = null
+
+// Everything except masks, crop and LUT
+private fun pack(engine: Engine): String {
+    val g = engine.grade
+    val o = JSONObject()
+    o.put("v", JSONArray(engine.v.toList()))
+    o.put("fx", JSONArray(g.fx.toList()))
+    o.put("w", JSONArray(g.wheels.flatMap { it.toList() }))
+    o.put("c", JSONArray(g.curves.flatMap { it.toList() }))
+    return o.toString()
+}
+
+private fun unpack(engine: Engine, text: String) {
+    val g = engine.grade
+    val o = JSONObject(text)
+    val v = o.getJSONArray("v")
+    engine.v = IntArray(47) { v.optInt(it) }
+    val fx = o.getJSONArray("fx")
+    for (i in g.fx.indices) g.fx[i] = fx.optInt(i)
+    var k = 0
+    val w = o.getJSONArray("w")
+    for (wheel in g.wheels) for (i in 0..2) wheel[i] = w.optDouble(k++, 0.0).toFloat()
+    k = 0
+    val c = o.getJSONArray("c")
+    for (curve in g.curves) for (i in curve.indices) curve[i] = c.optDouble(k++, 0.0).toFloat()
+    g.dirty = true
+}
+
 private class Pad(context: Context, val paintIt: (Canvas, Float, Float) -> Unit,
                   val touch: (Float, Float) -> Unit) : View(context) {
     override fun onDraw(c: Canvas) = paintIt(c, width.toFloat(), height.toFloat())
@@ -74,6 +106,7 @@ private fun bar(context: Context, low: Int, high: Int, start: Int, set: (Int) ->
         min = low
         max = high
         progress = start
+        tag = 0
         setPadding(32, 16, 32, 32)
         setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
             override fun onProgressChanged(s: SeekBar, p: Int, user: Boolean) {
@@ -198,6 +231,83 @@ private fun scopePanel(context: Context, panel: LinearLayout, engine: Engine, re
     panel.post { refresh() }
 }
 
+private fun presetPanel(context: Context, panel: LinearLayout, engine: Engine,
+                        redraw: () -> Unit, refill: () -> Unit) {
+    val prefs = context.getSharedPreferences("presets", Context.MODE_PRIVATE)
+    fun apply(text: String) {
+        try {
+            unpack(engine, text)
+            redraw()
+            refill()
+        } catch (e: Exception) {
+            Toast.makeText(context, "Couldn't apply that preset", Toast.LENGTH_SHORT).show()
+        }
+    }
+    panel.addView(TextView(context).apply {
+        text = "Presets save your sliders, wheels, curves and effects. Masks, crop and LUT are not included."
+        setTextColor(Color.LTGRAY)
+        setPadding(0, 8, 0, 16)
+    })
+    panel.addView(Button(context).apply {
+        text = "Save current look as preset"
+        isAllCaps = false
+        setOnClickListener {
+            val input = EditText(context)
+            input.hint = "Preset name"
+            AlertDialog.Builder(context).setTitle("Save preset").setView(input)
+                .setPositiveButton("Save") { _, _ ->
+                    val name = input.text.toString().trim()
+                    if (name.isNotEmpty()) {
+                        prefs.edit().putString("p_$name", pack(engine)).apply()
+                        refill()
+                    }
+                }.show()
+        }
+    })
+    val copy = LinearLayout(context)
+    copy.addView(Button(context).apply {
+        text = "Copy settings"
+        isAllCaps = false
+        setOnClickListener {
+            clip = pack(engine)
+            Toast.makeText(context, "Copied", Toast.LENGTH_SHORT).show()
+        }
+    }, LinearLayout.LayoutParams(0, -2, 1f))
+    copy.addView(Button(context).apply {
+        text = "Paste settings"
+        isAllCaps = false
+        setOnClickListener {
+            val text = clip
+            if (text == null) Toast.makeText(context, "Nothing copied yet", Toast.LENGTH_SHORT).show()
+            else apply(text)
+        }
+    }, LinearLayout.LayoutParams(0, -2, 1f))
+    panel.addView(copy)
+    val names = prefs.all.keys.filter { it.startsWith("p_") }.sorted()
+    if (names.isEmpty()) panel.addView(TextView(context).apply {
+        text = "No saved presets yet"
+        setTextColor(Color.WHITE)
+        setPadding(0, 24, 0, 0)
+    })
+    for (key in names) {
+        val line = LinearLayout(context)
+        line.addView(Button(context).apply {
+            text = key.removePrefix("p_")
+            isAllCaps = false
+            setOnClickListener { prefs.getString(key, null)?.let { apply(it) } }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        line.addView(Button(context).apply {
+            text = "Delete"
+            isAllCaps = false
+            setOnClickListener {
+                prefs.edit().remove(key).apply()
+                refill()
+            }
+        })
+        panel.addView(line)
+    }
+}
+
 fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: () -> Unit) {
     val g = engine.grade
     fun refill() {
@@ -220,7 +330,12 @@ fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: ()
         panel.addView(HorizontalScrollView(context).apply { addView(row) })
     }
 
-    choices(listOf("Color grade", "Effects", "Scopes"), g.tab) { g.tab = it }
+    choices(listOf("Color grade", "Effects", "Scopes", "Presets"), g.tab) { g.tab = it }
+
+    if (g.tab == 3) {
+        presetPanel(context, panel, engine, redraw) { refill() }
+        return
+    }
 
     if (g.tab == 2) {
         scopePanel(context, panel, engine, redraw)
