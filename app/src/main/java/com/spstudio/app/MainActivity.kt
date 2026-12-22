@@ -10,6 +10,7 @@ import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Bundle
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.*
 import android.widget.*
 import kotlin.math.*
@@ -693,7 +694,10 @@ class MainActivity : Activity() {
     private fun pick(request: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.addCategory(Intent.CATEGORY_OPENABLE)
-        intent.type = if (request == 1) "image/*" else "*/*"
+        intent.type = "*/*"
+        // RAW files are often labelled as generic data, so allow those too
+        if (request == 1) intent.putExtra(Intent.EXTRA_MIME_TYPES,
+            arrayOf("image/*", "application/octet-stream"))
         startActivityForResult(intent, request)
     }
 
@@ -711,7 +715,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun isRaw(uri: Uri): Boolean {
+        val name = contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME),
+            null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: return false
+        return name.substringAfterLast('.', "").lowercase() in
+            listOf("dng", "cr2", "cr3", "nef", "nrw", "arw", "orf", "raf", "rw2", "pef", "srw")
+    }
+
     private fun load(uri: Uri) {
+        val raw = isRaw(uri)
         try {
             var b = ImageDecoder.decodeBitmap(ImageDecoder.createSource(contentResolver, uri)) { d, info, _ ->
                 d.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
@@ -731,8 +743,10 @@ class MainActivity : Activity() {
             redo.clear()
             rebuild()
             fill()
-        } catch (e: Exception) {
-            toast("Couldn't open this photo")
+            if (raw) toast("RAW opened with your phone's own decoder")
+        } catch (e: Throwable) {
+            toast(if (raw) "Your phone can't read this RAW type. DNG usually works."
+                else "Couldn't open this photo")
         }
     }
 
