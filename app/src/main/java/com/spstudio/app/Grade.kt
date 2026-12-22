@@ -244,7 +244,7 @@ private fun presetPanel(context: Context, panel: LinearLayout, engine: Engine,
         }
     }
     panel.addView(TextView(context).apply {
-        text = "Presets save your sliders, wheels, curves and effects. Masks, crop and LUT are not included."
+        text = "Presets save your sliders, wheels, curves and effects. Masks, crop, LUT and color space are not included."
         setTextColor(Color.LTGRAY)
         setPadding(0, 8, 0, 16)
     })
@@ -330,7 +330,27 @@ fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: ()
         panel.addView(HorizontalScrollView(context).apply { addView(row) })
     }
 
-    choices(listOf("Color grade", "Effects", "Scopes", "Presets"), g.tab) { g.tab = it }
+    choices(listOf("Color grade", "Effects", "Scopes", "Presets", "Space"), g.tab) { g.tab = it }
+
+    if (g.tab == 4) {
+        fun note(s: String) = panel.addView(TextView(context).apply {
+            text = s
+            setTextColor(Color.LTGRAY)
+            setPadding(0, 16, 0, 8)
+        })
+        note("Input: what the photo was shot as. Use S-Log3, LogC3 or V-Log only for flat log " +
+            "footage. Camera colors are not converted, only the tone curve.")
+        choices(listOf("Normal", "S-Log3", "LogC3", "V-Log"), engine.inputLog) {
+            engine.inputLog = it
+            redraw()
+        }
+        note("Output: the color space of the saved file, with its profile embedded. " +
+            "The preview on screen always stays sRGB.")
+        choices(listOf("sRGB", "Display P3", "Adobe RGB", "Rec.2020"), engine.outSpace) {
+            engine.outSpace = it
+        }
+        return
+    }
 
     if (g.tab == 3) {
         presetPanel(context, panel, engine, redraw) { refill() }
