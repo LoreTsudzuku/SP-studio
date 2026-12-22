@@ -17,6 +17,10 @@ class Grade {
     val wheels = Array(4) { FloatArray(3) }
     val curves = Array(8) { FloatArray(if (it < 4 || it == 7) 5 else 6) }
     val fx = IntArray(12)
+    // 0-8 channel matrix, 9 chroma, 10 density, 11-13 saturation by tone,
+    // 14 neutral protection, 15-17 color replace
+    val adv = IntArray(20)
+    var iso = 0
     var tab = 0
     @Volatile var dirty = true
     var selected = 0
@@ -63,12 +67,13 @@ class Grade {
 
 private var clip: String? = null
 
-// Everything except masks, crop and LUT
+// Everything except masks, crop, LUT and color space
 private fun pack(engine: Engine): String {
     val g = engine.grade
     val o = JSONObject()
     o.put("v", JSONArray(engine.v.toList()))
     o.put("fx", JSONArray(g.fx.toList()))
+    o.put("a", JSONArray(g.adv.toList()))
     o.put("w", JSONArray(g.wheels.flatMap { it.toList() }))
     o.put("c", JSONArray(g.curves.flatMap { it.toList() }))
     return o.toString()
@@ -81,6 +86,8 @@ private fun unpack(engine: Engine, text: String) {
     engine.v = IntArray(47) { v.optInt(it) }
     val fx = o.getJSONArray("fx")
     for (i in g.fx.indices) g.fx[i] = fx.optInt(i)
+    val a = o.optJSONArray("a")
+    for (i in g.adv.indices) g.adv[i] = a?.optInt(i) ?: 0
     var k = 0
     val w = o.getJSONArray("w")
     for (wheel in g.wheels) for (i in 0..2) wheel[i] = w.optDouble(k++, 0.0).toFloat()
@@ -244,7 +251,7 @@ private fun presetPanel(context: Context, panel: LinearLayout, engine: Engine,
         }
     }
     panel.addView(TextView(context).apply {
-        text = "Presets save your sliders, wheels, curves and effects. Masks, crop, LUT and color space are not included."
+        text = "Presets save your sliders, wheels, curves, effects and advanced color. Masks, crop, LUT and color space are not included."
         setTextColor(Color.LTGRAY)
         setPadding(0, 8, 0, 16)
     })
@@ -329,15 +336,54 @@ fun gradePanel(context: Context, panel: LinearLayout, engine: Engine, redraw: ()
         }
         panel.addView(HorizontalScrollView(context).apply { addView(row) })
     }
+    fun note(s: String) = panel.addView(TextView(context).apply {
+        text = s
+        setTextColor(Color.LTGRAY)
+        setPadding(0, 16, 0, 8)
+    })
+    fun advSlider(name: String, i: Int, low: Int = -100, high: Int = 100) {
+        val label = TextView(context)
+        label.setTextColor(Color.WHITE)
+        label.text = "$name  ${g.adv[i]}"
+        panel.addView(label)
+        panel.addView(bar(context, low, high, g.adv[i]) {
+            g.adv[i] = it
+            label.text = "$name  $it"
+            redraw()
+        })
+    }
 
-    choices(listOf("Color grade", "Effects", "Scopes", "Presets", "Space"), g.tab) { g.tab = it }
+    choices(listOf("Color grade", "Effects", "Scopes", "Presets", "Space", "Advanced"), g.tab) { g.tab = it }
+
+    if (g.tab == 5) {
+        note("Channel matrix: how much of each input color goes into each output color. " +
+            "Zero means no change. Applied after the Mixer.")
+        val names = listOf("Red", "Green", "Blue")
+        for (out in 0..2) for (inp in 0..2) advSlider("${names[out]} out from ${names[inp]}", out * 3 + inp)
+        note("Tone and chroma")
+        advSlider("Chroma compress / expand", 9)
+        advSlider("Color density (darken rich colors)", 10)
+        advSlider("Saturation in shadows", 11)
+        advSlider("Saturation in midtones", 12)
+        advSlider("Saturation in highlights", 13)
+        advSlider("Neutral protection", 14, 0, 100)
+        note("Color replace: pick the hue to change, its width, and how far to move it.")
+        advSlider("Replace from hue (0 red, 120 green, 240 blue)", 15, 0, 360)
+        advSlider("Replace range", 16, 0, 100)
+        advSlider("Replace shift", 17, -180, 180)
+        note("Channel view (preview only, never saved)")
+        choices(listOf("Off", "Red", "Green", "Blue"), g.iso) {
+            g.iso = it
+            redraw()
+        }
+        panel.addView(Button(context).apply {
+            text = "Reset advanced color"
+            setOnClickListener { g.adv.fill(0); g.iso = 0; redraw(); refill() }
+        })
+        return
+    }
 
     if (g.tab == 4) {
-        fun note(s: String) = panel.addView(TextView(context).apply {
-            text = s
-            setTextColor(Color.LTGRAY)
-            setPadding(0, 16, 0, 8)
-        })
         note("Input: what the photo was shot as. Use S-Log3, LogC3 or V-Log only for flat log " +
             "footage. Camera colors are not converted, only the tone curve.")
         choices(listOf("Normal", "S-Log3", "LogC3", "V-Log"), engine.inputLog) {
