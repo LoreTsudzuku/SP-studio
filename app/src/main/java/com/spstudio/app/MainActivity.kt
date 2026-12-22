@@ -40,6 +40,9 @@ class MainActivity : Activity() {
     private val strokes = ArrayDeque<Pair<MaskLayer, Bitmap>>()
     private val undo = ArrayDeque<IntArray>()
     private val redo = ArrayDeque<IntArray>()
+    private val blends = listOf("Normal", "Multiply", "Screen", "Overlay", "Soft light",
+        "Hard light", "Color dodge", "Color burn", "Difference", "Exclusion", "Darken",
+        "Lighten", "Hue", "Saturation", "Color", "Luminosity")
 
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
@@ -358,7 +361,10 @@ class MainActivity : Activity() {
         val k = maskScale(src)
         val (m, w, h) = geo.build(src.width, src.height, tool == "Crop")
         for (layer in engine.layers) {
-            if (layer.linear) {
+            if (layer.whole) {
+                layer.shown = blank(w * k, h * k)
+                layer.shown.eraseColor(Color.BLACK)
+            } else if (layer.linear) {
                 val p = floatArrayOf(layer.a.x * old.width, layer.a.y * old.height,
                     layer.b.x * old.width, layer.b.y * old.height)
                 val back = Matrix()
@@ -389,19 +395,41 @@ class MainActivity : Activity() {
         resetZoom()
     }
 
-    // ---------- Masks ----------
+    // ---------- Masks and layers ----------
 
-    private fun addMask(linear: Boolean) {
+    private fun addMask(linear: Boolean, whole: Boolean = false) {
         val src = original ?: return
         val photo = engine.photo ?: return
-        if (engine.layers.size >= 4) return toast("4 masks is the limit for now")
+        if (engine.layers.size >= 4) return toast("4 layers is the limit for now")
         val k = maskScale(src)
         val layer = MaskLayer(linear, blank(src.width * k, src.height * k),
-            blank(photo.width * k, photo.height * k))
+            blank(photo.width * k, photo.height * k), whole)
+        if (whole) layer.shown.eraseColor(Color.BLACK)
         if (linear) paintLinear(layer)
         engine.layers = engine.layers + layer
         current = engine.layers.size - 1
         engine.maskDirty = true
+    }
+
+    private fun addDialog() {
+        AlertDialog.Builder(this).setTitle("Add layer")
+            .setItems(arrayOf("Brush (paint an area)", "Line (gradient)",
+                "Whole photo (adjustment layer)")) { _, i ->
+                addMask(i == 1, i == 2)
+                fill()
+            }.show()
+    }
+
+    private fun move(d: Int) {
+        val j = current + d
+        if (j !in engine.layers.indices) return
+        val list = engine.layers.toMutableList()
+        list.add(j, list.removeAt(current))
+        engine.layers = list
+        current = j
+        strokes.clear()
+        engine.maskDirty = true
+        fill()
     }
 
     private fun paintLinear(layer: MaskLayer) {
@@ -416,8 +444,8 @@ class MainActivity : Activity() {
 
     private fun maskPanel() {
         engine.layers.forEachIndexed { i, layer ->
-            val name = "${i + 1} ${if (layer.linear) "Line" else "Brush"}"
-            val b = button(name) { current = i; fill() }
+            val kind = if (layer.whole) "All" else if (layer.linear) "Line" else "Brush"
+            val b = button("${i + 1} $kind${if (layer.on) "" else " off"}") { current = i; fill() }
             b.textSize = 11f
             if (i == current) {
                 b.backgroundTintList = ColorStateList.valueOf(Color.rgb(245, 197, 66))
@@ -425,29 +453,46 @@ class MainActivity : Activity() {
             }
             side.addView(b)
         }
-        side.addView(button("+Brush") { addMask(false); fill() }.apply { textSize = 11f })
-        side.addView(button("+Line") { addMask(true); fill() }.apply { textSize = 11f })
+        side.addView(button("+ Add") { addDialog() }.apply { textSize = 11f })
 
         val layer = engine.layers.getOrNull(current) ?: return
-        val buttons = mutableListOf<View>(
-            button("Overlay") { showOverlay = !showOverlay; fill() },
-            button("Delete mask") {
+        val top = mutableListOf<View>(button("Overlay") { showOverlay = !showOverlay; fill() })
+        if (!layer.linear && !layer.whole) {
+            top.add(0, button(if (erase) "● Erase" else "Erase") { erase = !erase; fill() })
+            top.add(1, button("Undo stroke") { undoStroke() })
+        }
+        panel.addView(row(*top.toTypedArray()))
+        panel.addView(row(
+            button(if (layer.on) "Bypass" else "● Bypassed") { layer.on = !layer.on; fill() },
+            button("Earlier") { move(-1) },
+            button("Later") { move(1) },
+            button("Delete") {
                 engine.layers = engine.layers - layer
                 current = maxOf(0, current - 1)
                 strokes.clear()
                 engine.maskDirty = true
                 if (engine.layers.isEmpty()) open("Mask") else fill()
-            })
-        if (!layer.linear) {
-            buttons.add(0, button(if (erase) "● Erase" else "Erase") { erase = !erase; fill() })
-            buttons.add(1, button("Undo stroke") { undoStroke() })
-        }
-        panel.addView(row(*buttons.toTypedArray()))
-        rangeSlider("Mask intensity", 0, 100, layer.amount, { layer.amount = it }, def = 100)
-        if (!layer.linear) rangeSlider("Brush size", 10, 200, brush, { brush = it }, def = 60)
+            }))
+        rangeSlider("Layer opacity", 0, 100, layer.amount, { layer.amount = it }, def = 100)
+        if (!layer.linear && !layer.whole) rangeSlider("Brush size", 10, 200, brush, { brush = it }, def = 60)
         listOf("Exposure", "Contrast", "Saturation", "Temperature", "Hue shift").forEachIndexed { i, n ->
-            rangeSlider("Mask $n", -100, 100, layer.v[i], { layer.v[i] = it })
+            rangeSlider("Layer $n", -100, 100, layer.v[i], { layer.v[i] = it })
         }
+        rangeSlider("Only above brightness", 0, 100, layer.lo, { layer.lo = it }, def = 0)
+        rangeSlider("Only below brightness", 0, 100, layer.hi, { layer.hi = it }, def = 100)
+        panel.addView(TextView(this).apply {
+            text = "Blend mode"
+            setTextColor(Color.WHITE)
+            setPadding(0, 16, 0, 0)
+        })
+        val modes = LinearLayout(this)
+        blends.forEachIndexed { i, n ->
+            modes.addView(button(if (layer.blend == i) "● $n" else n) {
+                layer.blend = i
+                fill()
+            })
+        }
+        panel.addView(HorizontalScrollView(this).apply { addView(modes) })
     }
 
     private fun paint(layer: MaskLayer, a: PointF, b: PointF) {
@@ -579,7 +624,8 @@ class MainActivity : Activity() {
             val layer = engine.layers.getOrNull(current)
             if (e.pointerCount > 1 && !multi) {
                 multi = true
-                if (last != null && tool == "Mask" && layer?.linear == false) undoStroke()
+                if (last != null && tool == "Mask" && layer != null &&
+                    !layer.linear && !layer.whole) undoStroke()
                 last = null
             }
             val p = toImage(e.x, e.y)
@@ -589,7 +635,7 @@ class MainActivity : Activity() {
                 if (down) grab = grabCrop(e.x, e.y)
                 last?.let { if (!multi) moveCrop(grab, p.x - it.x, p.y - it.y) }
                 last = p
-            } else if (tool == "Mask" && layer != null && p != null && !multi) {
+            } else if (tool == "Mask" && layer != null && !layer.whole && p != null && !multi) {
                 if (layer.linear) {
                     if (down) grab = grabLine(layer, e.x, e.y)
                     last?.let { moveLine(layer, grab, p, p.x - it.x, p.y - it.y) }
