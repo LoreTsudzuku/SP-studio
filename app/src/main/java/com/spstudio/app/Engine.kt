@@ -102,10 +102,13 @@ class Engine : GLSurfaceView.Renderer {
         glUniform4f(loc("view"), fx * z, fy * z, x, y)
         glUniform2f(loc("size"), p.width.toFloat(), p.height.toFloat())
         glUniform1fv(loc("ef"), 12, FloatArray(12) { grade.fx[it] / 100f }, 0)
+        glUniform1fv(loc("adv"), 20, FloatArray(20) { grade.adv[it] / 100f }, 0)
         glUniform1f(loc("off"), if (off) 1f else 0f)
         glUniform1f(loc("inp"), inputLog.toFloat())
-        // fy is negative during export: only then is the output space applied
+        // fy is negative during export: only then is the output space applied,
+        // and the channel view is never saved
         glUniform1f(loc("outp"), if (fy < 0) outSpace.toFloat() else 0f)
+        glUniform1f(loc("iso"), if (fy > 0) grade.iso.toFloat() else 0f)
         glUniform1fv(loc("u"), 20, FloatArray(20) { v[it] / 100f }, 0)
         glUniform3fv(loc("mx"), 8, FloatArray(24) { v[20 + it] / 100f }, 0)
         glUniform3f(loc("bal"), v[44] / 100f, v[45] / 100f, v[46] / 100f)
@@ -190,6 +193,7 @@ varying vec2 t;
 uniform sampler2D im, lut, mk0, mk1, mk2, mk3;
 uniform vec2 size;
 uniform float ef[12];
+uniform float adv[20];
 uniform vec3 lift, gam, gain, offs;
 uniform float u[20];
 uniform float mv[20];
@@ -197,6 +201,7 @@ uniform vec4 amt, sel;
 uniform float off;
 uniform float inp;
 uniform float outp;
+uniform float iso;
 uniform float split;
 uniform vec3 bal;
 uniform vec3 mx[8];
@@ -290,6 +295,29 @@ vec3 local(vec3 o, float area, float ex, float co, float sa, float te, float hu)
     q.x = mod(q.x + hu * 180.0 + 360.0, 360.0);
     return mix(o, rgb(q), area);
 }
+vec3 advanced(vec3 start) {
+    vec3 m = vec3(
+        dot(vec3(1.0 + adv[0], adv[1], adv[2]), start),
+        dot(vec3(adv[3], 1.0 + adv[4], adv[5]), start),
+        dot(vec3(adv[6], adv[7], 1.0 + adv[8]), start));
+    vec3 p = hsl(clamp(m, 0.0, 1.0));
+    float lum = L(m);
+    float dark = 1.0 - smoothstep(0.0, 0.5, lum);
+    float bright = smoothstep(0.5, 1.0, lum);
+    float middle = 1.0 - dark - bright;
+    p.y *= max(0.0, 1.0 + adv[11] * dark + adv[12] * middle + adv[13] * bright);
+    float cc = adv[9];
+    p.y = cc > 0.0 ? pow(p.y, 1.0 - cc * 0.5) : p.y / (1.0 - cc * p.y * 2.0);
+    p.z -= adv[10] * 0.3 * p.y;
+    float centre = adv[15] * 100.0;
+    float half = 5.0 + adv[16] * 60.0;
+    float dh = abs(mod(p.x - centre + 540.0, 360.0) - 180.0);
+    float inside = (1.0 - smoothstep(half * 0.5, half, dh)) * smoothstep(0.05, 0.2, p.y);
+    p.x = mod(p.x + adv[17] * 100.0 * inside + 360.0, 360.0);
+    vec3 r = rgb(vec3(p.x, clamp(p.y, 0.0, 1.0), clamp(p.z, 0.0, 1.0)));
+    float colored = smoothstep(0.0, 0.25, hsl(start).y);
+    return mix(start, r, mix(1.0, colored, adv[14]));
+}
 void main() {
     vec3 c = src(t);
     if (off > 0.5 || t.x < split) { gl_FragColor = vec4(texture2D(im, t).rgb, 1.0); return; }
@@ -342,7 +370,7 @@ void main() {
     h.x = mod(h.x + d.x * 30.0 * k + u[19] * 180.0 + 360.0, 360.0);
     h.y = clamp(h.y * (1.0 + d.y * k), 0.0, 1.0);
     h.z = clamp(h.z + d.z * 0.25 * k, 0.0, 1.0);
-    vec3 o = rgb(h);
+    vec3 o = advanced(rgb(h));
     o = o * (1.0 + gain * 0.5) + lift * 0.25 * (1.0 - o) + offs * 0.2;
     o = pow(clamp(o, 0.0, 1.0), 1.0 / max(1.0 + gam * 0.5, vec3(0.2)));
     o = vec3(look(o.r, 0.0).r, look(o.g, 0.0).g, look(o.b, 0.0).b);
@@ -369,6 +397,7 @@ void main() {
     float noise = fract(sin(dot(floor(t * size / 2.0), vec2(12.9898, 78.233))) * 43758.5453);
     o += (noise - 0.5) * ef[7] * 0.25;
     o = mix(o, vec3(1.0, 0.1, 0.3), dot(area, sel) * 0.5);
+    if (iso > 0.5) o = vec3(iso < 1.5 ? o.r : (iso < 2.5 ? o.g : o.b));
     gl_FragColor = vec4(outspace(o), 1.0);
 }
 """
