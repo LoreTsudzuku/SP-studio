@@ -301,11 +301,12 @@ vec3 blendMode(vec3 b, vec3 s, float m) {
     if (m < 9.5) return b + s - 2.0 * b * s;
     if (m < 10.5) return min(b, s);
     if (m < 11.5) return max(b, s);
-    vec3 hb = hsl(b), hs = hsl(s);
-    if (m < 12.5) return rgb(vec3(hs.x, hb.y, hb.z));
-    if (m < 13.5) return rgb(vec3(hb.x, hs.y, hb.z));
-    if (m < 14.5) return rgb(vec3(hs.x, hs.y, hb.z));
-    return rgb(vec3(hb.x, hb.y, hs.z));
+    vec3 hb = hsl(b);
+    vec3 hc = hsl(s);
+    if (m < 12.5) return rgb(vec3(hc.x, hb.y, hb.z));
+    if (m < 13.5) return rgb(vec3(hb.x, hc.y, hb.z));
+    if (m < 14.5) return rgb(vec3(hc.x, hc.y, hb.z));
+    return rgb(vec3(hb.x, hb.y, hc.z));
 }
 vec4 look(float x, float row) {
     return texture2D(lut, vec2(x * 255.0 / 256.0 + 0.5 / 256.0, (row + 0.5) / 3.0));
@@ -323,7 +324,7 @@ vec3 blur(float r) {
 vec3 local(vec3 o, float area, float mode, float lo, float hi,
            float ex, float co, float sa, float te, float hu) {
     float l = L(o);
-    float range = (lo <= 0.0 ? 1.0 : smoothstep(lo - 0.05, lo + 0.05, l))
+    float band = (lo <= 0.0 ? 1.0 : smoothstep(lo - 0.05, lo + 0.05, l))
         * (hi >= 1.0 ? 1.0 : 1.0 - smoothstep(hi - 0.05, hi + 0.05, l));
     vec3 e = o * pow(2.0, ex * 2.0);
     e = (e - 0.5) * (1.0 + co * 0.6) + 0.5;
@@ -332,7 +333,7 @@ vec3 local(vec3 o, float area, float mode, float lo, float hi,
     e = mix(vec3(L(e)), e, 1.0 + sa);
     vec3 q = hsl(clamp(e, 0.0, 1.0));
     q.x = mod(q.x + hu * 180.0 + 360.0, 360.0);
-    return mix(o, blendMode(o, rgb(q), mode), area * range);
+    return mix(o, blendMode(o, rgb(q), mode), area * band);
 }
 vec3 advanced(vec3 start) {
     vec3 m = vec3(
@@ -349,9 +350,9 @@ vec3 advanced(vec3 start) {
     p.y = cc > 0.0 ? pow(p.y, 1.0 - cc * 0.5) : p.y / (1.0 - cc * p.y * 2.0);
     p.z -= adv[10] * 0.3 * p.y;
     float centre = adv[15] * 100.0;
-    float half = 5.0 + adv[16] * 60.0;
+    float spread = 5.0 + adv[16] * 60.0;
     float dh = abs(mod(p.x - centre + 540.0, 360.0) - 180.0);
-    float inside = (1.0 - smoothstep(half * 0.5, half, dh)) * smoothstep(0.05, 0.2, p.y);
+    float inside = (1.0 - smoothstep(spread * 0.5, spread, dh)) * smoothstep(0.05, 0.2, p.y);
     p.x = mod(p.x + adv[17] * 100.0 * inside + 360.0, 360.0);
     vec3 r = rgb(vec3(p.x, clamp(p.y, 0.0, 1.0), clamp(p.z, 0.0, 1.0)));
     float colored = smoothstep(0.0, 0.25, hsl(start).y);
