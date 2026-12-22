@@ -11,9 +11,14 @@ import java.nio.ByteOrder
 import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 
-class MaskLayer(val linear: Boolean, var full: Bitmap, var shown: Bitmap) {
+class MaskLayer(val linear: Boolean, var full: Bitmap, var shown: Bitmap,
+                val whole: Boolean = false) {
     val v = IntArray(5)
     var amount = 100
+    var blend = 0
+    var on = true
+    var lo = 0
+    var hi = 100
     val a = PointF(0.5f, 0.3f)
     val b = PointF(0.5f, 0.7f)
 }
@@ -121,8 +126,17 @@ class Engine : GLSurfaceView.Renderer {
         val list = layers
         glUniform1fv(loc("mv"), 20,
             FloatArray(20) { (list.getOrNull(it / 5)?.v?.get(it % 5) ?: 0) / 100f }, 0)
-        val amt = FloatArray(4) { (list.getOrNull(it)?.amount ?: 0) / 100f }
+        val amt = FloatArray(4) {
+            val l = list.getOrNull(it)
+            if (l == null || !l.on) 0f else l.amount / 100f
+        }
         glUniform4f(loc("amt"), amt[0], amt[1], amt[2], amt[3])
+        val bm = FloatArray(4) { (list.getOrNull(it)?.blend ?: 0).toFloat() }
+        glUniform4f(loc("bm"), bm[0], bm[1], bm[2], bm[3])
+        val lo = FloatArray(4) { (list.getOrNull(it)?.lo ?: 0) / 100f }
+        glUniform4f(loc("lrLo"), lo[0], lo[1], lo[2], lo[3])
+        val hi = FloatArray(4) { (list.getOrNull(it)?.hi ?: 100) / 100f }
+        glUniform4f(loc("lrHi"), hi[0], hi[1], hi[2], hi[3])
         val sel = FloatArray(4) { if (it == selected && it < list.size && fy > 0) 1f else 0f }
         glUniform4f(loc("sel"), sel[0], sel[1], sel[2], sel[3])
         glUniform1f(loc("split"), if (split && fy > 0) 0.5f else 0f)
@@ -197,7 +211,7 @@ uniform float adv[20];
 uniform vec3 lift, gam, gain, offs;
 uniform float u[20];
 uniform float mv[20];
-uniform vec4 amt, sel;
+uniform vec4 amt, sel, bm, lrLo, lrHi;
 uniform float off;
 uniform float inp;
 uniform float outp;
@@ -272,6 +286,27 @@ vec3 rgb(vec3 h) {
     vec3 k = clamp(abs(mod(h.x / 60.0 + vec3(0.0, 4.0, 2.0), 6.0) - 3.0) - 1.0, 0.0, 1.0);
     return h.z + h.y * (k - 0.5) * (1.0 - abs(2.0 * h.z - 1.0));
 }
+vec3 blendMode(vec3 b, vec3 s, float m) {
+    b = clamp(b, 0.0, 1.0);
+    s = clamp(s, 0.0, 1.0);
+    if (m < 0.5) return s;
+    if (m < 1.5) return b * s;
+    if (m < 2.5) return 1.0 - (1.0 - b) * (1.0 - s);
+    if (m < 3.5) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(0.5, b));
+    if (m < 4.5) return (1.0 - 2.0 * s) * b * b + 2.0 * s * b;
+    if (m < 5.5) return mix(2.0 * b * s, 1.0 - 2.0 * (1.0 - b) * (1.0 - s), step(0.5, s));
+    if (m < 6.5) return min(b / max(1.0 - s, vec3(0.001)), vec3(1.0));
+    if (m < 7.5) return 1.0 - min((1.0 - b) / max(s, vec3(0.001)), vec3(1.0));
+    if (m < 8.5) return abs(b - s);
+    if (m < 9.5) return b + s - 2.0 * b * s;
+    if (m < 10.5) return min(b, s);
+    if (m < 11.5) return max(b, s);
+    vec3 hb = hsl(b), hs = hsl(s);
+    if (m < 12.5) return rgb(vec3(hs.x, hb.y, hb.z));
+    if (m < 13.5) return rgb(vec3(hb.x, hs.y, hb.z));
+    if (m < 14.5) return rgb(vec3(hs.x, hs.y, hb.z));
+    return rgb(vec3(hb.x, hb.y, hs.z));
+}
 vec4 look(float x, float row) {
     return texture2D(lut, vec2(x * 255.0 / 256.0 + 0.5 / 256.0, (row + 0.5) / 3.0));
 }
@@ -285,7 +320,11 @@ vec3 blur(float r) {
     sum += src(t + vec2(d.x, -d.y)) + src(t + vec2(-d.x, d.y));
     return sum / 10.0;
 }
-vec3 local(vec3 o, float area, float ex, float co, float sa, float te, float hu) {
+vec3 local(vec3 o, float area, float mode, float lo, float hi,
+           float ex, float co, float sa, float te, float hu) {
+    float l = L(o);
+    float range = (lo <= 0.0 ? 1.0 : smoothstep(lo - 0.05, lo + 0.05, l))
+        * (hi >= 1.0 ? 1.0 : 1.0 - smoothstep(hi - 0.05, hi + 0.05, l));
     vec3 e = o * pow(2.0, ex * 2.0);
     e = (e - 0.5) * (1.0 + co * 0.6) + 0.5;
     e.r += te * 0.12;
@@ -293,7 +332,7 @@ vec3 local(vec3 o, float area, float ex, float co, float sa, float te, float hu)
     e = mix(vec3(L(e)), e, 1.0 + sa);
     vec3 q = hsl(clamp(e, 0.0, 1.0));
     q.x = mod(q.x + hu * 180.0 + 360.0, 360.0);
-    return mix(o, rgb(q), area);
+    return mix(o, blendMode(o, rgb(q), mode), area * range);
 }
 vec3 advanced(vec3 start) {
     vec3 m = vec3(
@@ -384,10 +423,10 @@ void main() {
     o = rgb(n);
     vec4 area = vec4(texture2D(mk0, t).a, texture2D(mk1, t).a,
         texture2D(mk2, t).a, texture2D(mk3, t).a);
-    o = local(o, area.x * amt.x, mv[0], mv[1], mv[2], mv[3], mv[4]);
-    o = local(o, area.y * amt.y, mv[5], mv[6], mv[7], mv[8], mv[9]);
-    o = local(o, area.z * amt.z, mv[10], mv[11], mv[12], mv[13], mv[14]);
-    o = local(o, area.w * amt.w, mv[15], mv[16], mv[17], mv[18], mv[19]);
+    o = local(o, area.x * amt.x, bm.x, lrLo.x, lrHi.x, mv[0], mv[1], mv[2], mv[3], mv[4]);
+    o = local(o, area.y * amt.y, bm.y, lrLo.y, lrHi.y, mv[5], mv[6], mv[7], mv[8], mv[9]);
+    o = local(o, area.z * amt.z, bm.z, lrLo.z, lrHi.z, mv[10], mv[11], mv[12], mv[13], mv[14]);
+    o = local(o, area.w * amt.w, bm.w, lrLo.w, lrHi.w, mv[15], mv[16], mv[17], mv[18], mv[19]);
     float lum = L(o);
     o += (rgb(vec3(ef[8] * 100.0, 1.0, 0.5)) - 0.5) * ef[9] * 0.4 * (1.0 - smoothstep(0.0, 0.6, lum));
     o += (rgb(vec3(ef[10] * 100.0, 1.0, 0.5)) - 0.5) * ef[11] * 0.4 * smoothstep(0.4, 1.0, lum);
